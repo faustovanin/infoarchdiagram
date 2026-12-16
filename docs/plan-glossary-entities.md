@@ -1,6 +1,6 @@
 # Plan: glossary for agents + entity lifecycles
 
-Status: Phases 0–2 committed; Phase 3 done (uncommitted); Phase 4 next · Created 2026-12-16
+Status: Phases 0–3 committed; Phase 4 done (uncommitted); Phase 5 next · Created 2026-12-16
 
 ## Goals
 
@@ -122,6 +122,12 @@ flow: Negociação
 - **State machine view:** a state diagram for each entity.
   - Each transition is labeled with its event and personas and links to the flow nodes that trigger it.
   - Declared transitions that no flow uses are styled differently.
+- As built:
+  - Layout and SVG rendering are in `statemachine.js`, with Node tests. States are placed in columns by BFS distance from the initial states, and states that another entity creates also count as starting points.
+  - Backward edges take the first clear route: over the top, under the bottom, or sideways between adjacent columns.
+  - Usage is collected across all workspace documents. Opening `glossary.txt` shows which flow files use each transition and state.
+  - Flows that change a state without a declared transition are listed in an amber box.
+  - A transition counts as "used" only when a flow node's previous state is known from an ancestor `sets:`. A flow that starts without an ancestor state only counts as setting that state.
 
 ### 5. Agent-facing output
 

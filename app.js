@@ -164,6 +164,12 @@ page: Cart {sets: order.draft}
     let hasTagMenu = false;
     let hasGlossaryMenu = false;
     let hasProblemsMenu = false;
+    let hasEntityMenu = false;
+    let selectedEntityFilter = 'all'; // 'all', 'entityId' or 'entityId.stateId'
+    let currentEntities = []; // entities visible to the active document (local + use:)
+    let entityHighlight = null; // { matches: Set<node.index>, context: Set<node.index> } while filtering
+    let stateMachineEntityId = null;
+    let selectedStateMachineTransition = null;
     let currentDiagnostics = []; // Parser warnings for the current document
     let diagnosticsByNodeIndex = new Map(); // source line index -> warnings, for node markers
     let warningsByLineIndex = new Map(); // source line index -> warning messages, for the gutter
@@ -1161,6 +1167,7 @@ page: Cart {sets: order.draft}
       window.addEventListener('focus', refreshFolderFromDisk);
       window.setInterval(refreshFolderFromDisk, FOLDER_POLL_INTERVAL_MS);
       window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') closeStateMachine();
         if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
           e.preventDefault();
           saveToFile();
@@ -1727,6 +1734,7 @@ page: Cart {sets: order.draft}
         { key: 'persona', available: hasPersonaMenu, buttonId: 'btn-toggle-persona-menu', cardId: 'persona-filter-card' },
         { key: 'tag', available: hasTagMenu, buttonId: 'btn-toggle-tag-menu', cardId: 'tag-filter-card' },
         { key: 'glossary', available: hasGlossaryMenu, buttonId: 'btn-toggle-glossary-menu', cardId: 'glossary-card' },
+        { key: 'entity', available: hasEntityMenu, buttonId: 'btn-toggle-entity-menu', cardId: 'entity-filter-card' },
         { key: 'problems', available: hasProblemsMenu, buttonId: 'btn-toggle-problems-menu', cardId: 'problems-card' }
       ];
 
@@ -1769,6 +1777,7 @@ page: Cart {sets: order.draft}
         persona: hasPersonaMenu,
         tag: hasTagMenu,
         glossary: hasGlossaryMenu,
+        entity: hasEntityMenu,
         problems: hasProblemsMenu
       };
 
@@ -1951,6 +1960,10 @@ page: Cart {sets: order.draft}
           return `<li>${nameHtml}${code}${suffix}</li>`;
         });
         details.push(`<div class="text-[11px] text-slate-500 dark:text-slate-400">States:<ul class="list-disc pl-4 mt-0.5">${stateLabels.join('')}</ul></div>`);
+        const entity = currentEntities.find(candidate => candidate.name === entry.name);
+        if (entity) {
+          details.push(`<button type="button" onclick="openStateMachine('${escapeHtml(entity.id)}')" class="text-[11px] font-semibold text-teal-700 dark:text-teal-300 hover:underline flex items-center gap-0.5"><span class="material-symbols-outlined text-[13px]">account_tree</span>State machine</button>`);
+        }
       }
       if (entry.replaces && entry.replaces.length > 0) {
         details.push(`<p class="text-[11px] text-slate-500 dark:text-slate-400">Replaces: <span class="line-through">${entry.replaces.map(escapeHtml).join(', ')}</span></p>`);
@@ -2067,6 +2080,8 @@ page: Cart {sets: order.draft}
         if (tagResultsList) tagResultsList.innerHTML = '';
         if (glossaryList) glossaryList.innerHTML = '';
         updateProblems([]);
+        currentEntities = [];
+        updateEntityFilter([]);
         workspace.sources = new Set();
         renderWorkspacePanel();
         document.getElementById('tree-branches').innerHTML = '';
@@ -2081,6 +2096,7 @@ page: Cart {sets: order.draft}
 
       const parsed = parseDocument(text, { path: workspace.activePath || '', resolveUse });
       workspace.sources = new Set(parsed.sources);
+      currentEntities = parsed.entities;
       renderWorkspacePanel();
 
       document.getElementById('header-diagram-title').innerText = parsed.title;
@@ -2097,6 +2113,7 @@ page: Cart {sets: order.draft}
 
       const nodes = parsed.nodes;
       const rootNodes = parsed.rootNodes;
+      updateEntityFilter(nodes);
 
       // Clean up deleted node selection
       activeNodes = nodes;
@@ -2233,6 +2250,253 @@ page: Cart {sets: order.draft}
           </div>
         </button>
       `).join('');
+    }
+
+    // --- Entity filter ---------------------------------------------------------
+
+    function nodeMatchesEntityFilter(node, filter = selectedEntityFilter) {
+      if (filter === 'all' || !node.stateChanges) return false;
+      const [entityId, stateId] = filter.split('.');
+      return node.stateChanges.some(change => change.entity === entityId && (!stateId || change.state === stateId));
+    }
+
+    function updateEntityFilter(nodes) {
+      const select = document.getElementById('entitySelect');
+      const summary = document.getElementById('entity-results-summary');
+      const resultsList = document.getElementById('entity-results-list');
+      hasEntityMenu = currentEntities.length > 0;
+      entityHighlight = null;
+      if (!select || !summary || !resultsList) return;
+
+      if (!hasEntityMenu) {
+        selectedEntityFilter = 'all';
+        select.innerHTML = '';
+        resultsList.innerHTML = '';
+        refreshTopMenuPanels();
+        return;
+      }
+
+      const validValues = new Set(['all']);
+      const options = ['<option value="all">Highlight: none</option>'];
+      currentEntities.forEach(entity => {
+        validValues.add(entity.id);
+        const group = [`<option value="${escapeHtml(entity.id)}">${escapeHtml(entity.name)}: any state</option>`];
+        entity.states.forEach(state => {
+          validValues.add(`${entity.id}.${state.id}`);
+          group.push(`<option value="${escapeHtml(`${entity.id}.${state.id}`)}">${escapeHtml(entity.name)} → ${escapeHtml(state.name)}</option>`);
+        });
+        options.push(`<optgroup label="${escapeHtml(entity.name)}${entity.source ? ` (${escapeHtml(entity.source)})` : ''}">${group.join('')}</optgroup>`);
+      });
+      select.innerHTML = options.join('');
+      if (!validValues.has(selectedEntityFilter)) selectedEntityFilter = 'all';
+      select.value = selectedEntityFilter;
+
+      if (selectedEntityFilter === 'all') {
+        summary.textContent = 'Pick an entity or state to highlight the nodes that change it';
+        resultsList.innerHTML = currentEntities.map((entity, index) => `
+          <button type="button" onclick="openStateMachine('${escapeHtml(entity.id)}')" class="w-full text-left p-2 rounded-lg border border-slate-100 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/40 hover:border-teal-200 dark:hover:border-teal-700 transition-colors flex items-center justify-between gap-2">
+            <span class="truncate font-semibold text-slate-700 dark:text-slate-200">${escapeHtml(entity.name)}</span>
+            <span class="shrink-0 text-[10px] text-slate-400">${entity.states.length} states · ${entity.transitions.length} transitions</span>
+          </button>`).join('');
+        refreshTopMenuPanels();
+        return;
+      }
+
+      const matches = nodes.filter(node => nodeMatchesEntityFilter(node));
+      const context = new Set();
+      matches.forEach(node => {
+        for (let current = node; current; current = current.parent) context.add(current.index);
+      });
+      entityHighlight = { matches: new Set(matches.map(node => node.index)), context };
+
+      summary.textContent = `${matches.length} node${matches.length === 1 ? '' : 's'} in this document change it`;
+      resultsList.innerHTML = matches.length === 0
+        ? '<p class="text-slate-400 italic">No node in this document changes it. Other documents may: see the state machine view.</p>'
+        : matches.map(node => {
+          const changes = node.stateChanges
+            .filter(change => nodeMatchesEntityFilter({ stateChanges: [change] }))
+            .map(change => `${change.fromName ? `${escapeHtml(change.fromName)} → ` : ''}${escapeHtml(change.stateName)}`)
+            .join(', ');
+          return `
+          <button type="button" onclick="focusNodeByPath('${node.pathId}')" class="w-full text-left p-2 rounded-lg border border-slate-100 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/40 hover:border-teal-200 dark:hover:border-teal-700 hover:bg-white dark:hover:bg-slate-900 transition-colors">
+            <div class="flex items-center justify-between gap-2">
+              <span class="truncate font-semibold text-slate-700 dark:text-slate-200" title="${escapeHtml(node.label)}">${escapeHtml(node.label)}</span>
+              <span class="shrink-0 text-[10px] uppercase tracking-wide text-slate-400 dark:text-slate-500">${escapeHtml(node.type)}</span>
+            </div>
+            <div class="mt-0.5 text-[10px] text-teal-700 dark:text-teal-300 truncate">${changes}</div>
+          </button>`;
+        }).join('');
+      refreshTopMenuPanels();
+    }
+
+    function setEntityFilter(value) {
+      selectedEntityFilter = value;
+      parseAndRender();
+    }
+
+    // --- State machine view ----------------------------------------------------
+
+    // Where each transition/state of an entity is used, across every workspace document.
+    function collectEntityUsage(entityId) {
+      syncActiveDocFromEditor();
+      const usage = { transitions: new Map(), states: new Map(), undeclared: new Map() };
+      const add = (map, key, item) => {
+        if (!map.has(key)) map.set(key, []);
+        map.get(key).push(item);
+      };
+
+      workspace.docs.forEach(doc => {
+        let parsed;
+        try {
+          parsed = parseDocument(doc.text, { path: doc.path, resolveUse });
+        } catch (error) {
+          console.warn(`Could not parse ${doc.path}`, error);
+          return;
+        }
+        if (parsed.error) return; // no tree, so no reliable state changes
+        parsed.nodes.forEach(node => {
+          (node.stateChanges || []).filter(change => change.entity === entityId).forEach(change => {
+            const item = { path: doc.path, nodeIndex: node.index, label: node.label, type: node.type, change };
+            add(usage.states, change.state, item);
+            if (change.transition) add(usage.transitions, IAStateMachine.transitionKey(change.from, change.state), item);
+            if (!change.valid) add(usage.undeclared, IAStateMachine.transitionKey(change.from, change.state), item);
+          });
+        });
+      });
+      return usage;
+    }
+
+    function openStateMachine(entityId) {
+      if (currentEntities.length === 0) return;
+      const fromFilter = selectedEntityFilter !== 'all' ? selectedEntityFilter.split('.')[0] : null;
+      const wanted = entityId || fromFilter || stateMachineEntityId;
+      stateMachineEntityId = currentEntities.some(entity => entity.id === wanted) ? wanted : currentEntities[0].id;
+      selectedStateMachineTransition = null;
+      document.getElementById('stateMachineModal').classList.remove('hidden');
+      renderStateMachine();
+    }
+
+    function closeStateMachine() {
+      document.getElementById('stateMachineModal').classList.add('hidden');
+    }
+
+    function selectStateMachineEntity(entityId) {
+      stateMachineEntityId = entityId;
+      selectedStateMachineTransition = null;
+      renderStateMachine();
+    }
+
+    function selectStateMachineTransition(index) {
+      selectedStateMachineTransition = selectedStateMachineTransition === index ? null : index;
+      renderStateMachine();
+      const row = document.querySelector(`#sm-details [data-transition-row="${index}"]`);
+      if (row) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+
+    function openEntityUsage(path, nodeIndex) {
+      closeStateMachine();
+      if (path !== workspace.activePath) switchToDocument(path);
+      const node = activeNodes.find(candidate => candidate.index === nodeIndex);
+      if (node) focusNodeByPath(node.pathId);
+    }
+
+    function renderUsageLinks(items) {
+      if (!items || items.length === 0) return '<span class="text-slate-400 italic">not used</span>';
+      return items.map(item => {
+        const where = item.path !== workspace.activePath ? `<span class="text-slate-400">${escapeHtml(item.path)} › </span>` : '';
+        return `<button type="button" onclick='openEntityUsage(${escapeHtml(JSON.stringify(item.path))}, ${item.nodeIndex})' class="block text-left whitespace-nowrap hover:underline text-brand-600 dark:text-brand-300">${where}${escapeHtml(item.label)}</button>`;
+      }).join('');
+    }
+
+    function renderStateMachine() {
+      const entity = currentEntities.find(candidate => candidate.id === stateMachineEntityId);
+      const tabs = document.getElementById('sm-tabs');
+      const diagram = document.getElementById('sm-diagram');
+      const details = document.getElementById('sm-details');
+      if (!entity || !tabs || !diagram || !details) return;
+
+      tabs.innerHTML = currentEntities.map(candidate => `
+        <button type="button" onclick="selectStateMachineEntity('${escapeHtml(candidate.id)}')" class="px-2.5 py-1 rounded-lg text-xs font-semibold whitespace-nowrap ${candidate.id === entity.id ? 'bg-teal-100 dark:bg-teal-900/60 text-teal-800 dark:text-teal-200' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-700'}">${escapeHtml(candidate.name)}</button>
+      `).join('');
+
+      const usage = collectEntityUsage(entity.id);
+      const createdBy = new Map();
+      currentEntities.forEach(other => other.transitions.forEach(transition => {
+        (transition.creates || []).filter(target => target.entity === entity.id).forEach(target => {
+          if (!createdBy.has(target.state)) createdBy.set(target.state, []);
+          if (!createdBy.get(target.state).includes(other.name)) createdBy.get(target.state).push(other.name);
+        });
+      }));
+
+      const layout = IAStateMachine.layoutStateMachine(entity, {
+        usedTransitions: new Set(usage.transitions.keys()),
+        createdBy
+      });
+      diagram.innerHTML = `<div class="p-2 min-w-max">${IAStateMachine.renderStateMachineSvg(layout, {
+        onTransitionClick: 'selectStateMachineTransition',
+        selectedTransition: selectedStateMachineTransition
+      })}</div>`;
+
+      const stateName = id => (entity.states.find(state => state.id === id) || { name: id || '?' }).name;
+      const header = `
+        <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1 mb-3">
+          <h4 class="text-sm font-bold text-slate-900 dark:text-white">${escapeHtml(entity.name)}</h4>
+          ${entity.code ? `<code class="font-mono text-indigo-600 dark:text-indigo-300">${escapeHtml(entity.code)}</code>` : ''}
+          ${entity.source ? `<span class="text-slate-400 flex items-center gap-0.5"><span class="material-symbols-outlined text-[12px]">link</span>from ${escapeHtml(entity.source)}</span>` : ''}
+          ${entity.description ? `<span class="text-slate-500 dark:text-slate-400">${escapeHtml(entity.description)}</span>` : ''}
+        </div>`;
+
+      const transitionRows = entity.transitions.map((transition, index) => {
+        if (!transition.from || !transition.to) return '';
+        const key = IAStateMachine.transitionKey(transition.from, transition.to);
+        const isSelected = selectedStateMachineTransition === index;
+        const creates = (transition.creates || []).map(target => {
+          const targetEntity = currentEntities.find(candidate => candidate.id === target.entity);
+          const targetState = targetEntity && targetEntity.states.find(state => state.id === target.state);
+          return `${escapeHtml(targetEntity ? targetEntity.name : target.entity)} → ${escapeHtml(targetState ? targetState.name : target.state)}`;
+        }).join(', ');
+        return `
+          <tr data-transition-row="${index}" onclick="selectStateMachineTransition(${index})" class="cursor-pointer align-top border-t border-slate-100 dark:border-slate-700 ${isSelected ? 'bg-indigo-50 dark:bg-slate-700/60' : 'hover:bg-slate-50 dark:hover:bg-slate-700/30'}">
+            <td class="py-1.5 pr-3 font-semibold whitespace-nowrap">${escapeHtml(stateName(transition.from))} → ${escapeHtml(stateName(transition.to))}</td>
+            <td class="py-1.5 pr-3">${escapeHtml(transition.on || '')}</td>
+            <td class="py-1.5 pr-3">${escapeHtml((transition.personas || []).join(', '))}</td>
+            <td class="py-1.5 pr-3">${creates}</td>
+            <td class="py-1.5" onclick="event.stopPropagation()">${renderUsageLinks(usage.transitions.get(key))}</td>
+          </tr>`;
+      }).join('');
+
+      const stateRows = entity.states.map(state => {
+        const markers = [state.initial ? 'initial' : '', state.terminal ? 'terminal' : '', state.deprecated ? 'deprecated' : '',
+          createdBy.has(state.id) ? `created by ${createdBy.get(state.id).join(', ')}` : ''].filter(Boolean).join(', ');
+        return `
+          <tr class="align-top border-t border-slate-100 dark:border-slate-700">
+            <td class="py-1.5 pr-3 font-semibold ${state.deprecated ? 'line-through text-slate-400' : ''}">${escapeHtml(state.name)}</td>
+            <td class="py-1.5 pr-3"><code class="font-mono text-indigo-600 dark:text-indigo-300">${escapeHtml(state.code || '')}</code></td>
+            <td class="py-1.5 pr-3 text-slate-500 dark:text-slate-400">${escapeHtml(markers)}</td>
+            <td class="py-1.5">${renderUsageLinks(usage.states.get(state.id))}</td>
+          </tr>`;
+      }).join('');
+
+      const undeclared = [...usage.undeclared.entries()].map(([key, items]) => {
+        const [from, to] = key.split('->');
+        return `<li><strong>${escapeHtml(stateName(from))} → ${escapeHtml(stateName(to))}</strong>: ${renderUsageLinks(items).replace(/class="block /g, 'class="inline mr-2 ')}</li>`;
+      }).join('');
+
+      const th = text => `<th class="text-left font-semibold text-[10px] uppercase tracking-wider text-slate-400 pb-1 pr-3">${text}</th>`;
+      details.innerHTML = `
+        ${header}
+        ${undeclared ? `<div class="mb-4 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3 text-amber-800 dark:text-amber-200">
+          <p class="font-semibold mb-1">Flows change this entity's state without a declared transition:</p><ul class="space-y-1">${undeclared}</ul></div>` : ''}
+        <div class="space-y-6">
+          <div>
+            <p class="font-bold mb-1">Transitions</p>
+            <table class="w-full"><thead><tr>${th('Transition')}${th('Event')}${th('Personas')}${th('Creates')}${th('Used in')}</tr></thead><tbody>${transitionRows || '<tr><td class="text-slate-400 italic">No transitions declared.</td></tr>'}</tbody></table>
+          </div>
+          <div>
+            <p class="font-bold mb-1">States</p>
+            <table class="w-full"><thead><tr>${th('State')}${th('Code')}${th('')}${th('Set in')}</tr></thead><tbody>${stateRows}</tbody></table>
+          </div>
+        </div>`;
     }
 
     function setPersonaFilter(value) {
@@ -2579,6 +2843,15 @@ page: Cart {sets: order.draft}
             statusStyle = 'opacity-65 border-dashed border-2';
             badgeHtml = `<span class="bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-400 text-[8px] font-bold px-1.5 py-0.5 rounded uppercase">Draft</span>`;
             break;
+        }
+      }
+
+      // Entity filter: highlight nodes that change the entity, dim unrelated ones
+      if (entityHighlight) {
+        if (entityHighlight.matches.has(node.index)) {
+          statusStyle += ' ring-2 ring-teal-500 shadow-lg shadow-teal-500/20';
+        } else if (!entityHighlight.context.has(node.index)) {
+          g.setAttribute('opacity', '0.25');
         }
       }
 
@@ -3500,6 +3773,12 @@ page: Cart {sets: order.draft}
       removeDocumentAt,
       toggleWorkspaceList,
       resolveConflict,
+      setEntityFilter,
+      openStateMachine,
+      closeStateMachine,
+      selectStateMachineEntity,
+      selectStateMachineTransition,
+      openEntityUsage,
       focusDiagnostic,
       toggleTheme,
       toggleHelpModal,
