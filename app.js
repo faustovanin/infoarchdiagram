@@ -1395,7 +1395,7 @@ page: Cart {sets: order.draft}
     }
 
     // Syntax parsing lives in parser.js (pure, testable with `npm test`).
-    const { parseDocument, normalizePersonaValue, normalizeTagValue } = window.IADiagramParser;
+    const { parseDocument, normalizePersonaValue, normalizeTagValue, slugify } = window.IADiagramParser;
 
     function escapeHtml(value) {
       return String(value || '')
@@ -2463,6 +2463,150 @@ page: Cart {sets: order.draft}
       }).join('');
     }
 
+    // --- State machine as an image --------------------------------------------------
+
+    let stateMachineImageSource = null; // { entity, layout } of the tab on screen
+
+    const SM_IMAGE_SCALE = 2;
+    const SM_IMAGE_TITLE_HEIGHT = 34;
+    const SM_STYLE_PROPERTIES = ['fill', 'stroke', 'stroke-width', 'stroke-dasharray', 'opacity', 'font-size', 'font-weight', 'font-family', 'text-decoration'];
+
+    // The SVG uses Tailwind classes, which an <img>/canvas cannot see. Render it
+    // (without the selection highlight) in the live page so the current theme's
+    // classes apply, copy the computed colours onto each element, then serialize.
+    function buildStateMachineImageSvg() {
+      if (!stateMachineImageSource) return null;
+      const { entity, layout } = stateMachineImageSource;
+      const dark = document.documentElement.classList.contains('dark');
+      const background = dark ? '#0f172a' : '#ffffff';
+      const titleColor = dark ? '#f1f5f9' : '#0f172a';
+      const subtitleColor = dark ? '#a5b4fc' : '#4f46e5';
+
+      const host = document.createElement('div');
+      host.style.cssText = 'position:fixed;left:-100000px;top:0;pointer-events:none;';
+      host.innerHTML = IAStateMachine.renderStateMachineSvg(layout, {});
+      document.body.appendChild(host);
+      try {
+        const svg = host.querySelector('svg');
+        // Crop to what is drawn (states, edges, labels), with some padding.
+        const box = svg.getBBox();
+        const pad = 20;
+        svg.querySelectorAll('*').forEach(element => {
+          const computed = getComputedStyle(element);
+          SM_STYLE_PROPERTIES.forEach(property => {
+            const value = computed.getPropertyValue(property);
+            if (value) element.style.setProperty(property, value);
+          });
+          element.removeAttribute('class');
+          element.removeAttribute('onclick');
+        });
+
+        const width = Math.ceil(Math.max(box.width + pad * 2, 240));
+        const height = Math.ceil(box.height + pad + SM_IMAGE_TITLE_HEIGHT + 8);
+        const ns = 'http://www.w3.org/2000/svg';
+        const content = document.createElementNS(ns, 'g');
+        content.setAttribute('transform', `translate(${(pad - box.x).toFixed(1)} ${(SM_IMAGE_TITLE_HEIGHT + 8 - box.y).toFixed(1)})`);
+        [...svg.childNodes].forEach(child => { if (child.nodeName !== 'defs') content.appendChild(child); });
+
+        const backgroundRect = document.createElementNS(ns, 'rect');
+        backgroundRect.setAttribute('width', width);
+        backgroundRect.setAttribute('height', height);
+        backgroundRect.setAttribute('fill', background);
+        const title = document.createElementNS(ns, 'text');
+        title.setAttribute('x', pad);
+        title.setAttribute('y', 24);
+        title.setAttribute('font-size', '15');
+        title.setAttribute('font-weight', '700');
+        title.setAttribute('fill', titleColor);
+        title.textContent = entity.name;
+        if (entity.code) {
+          const code = document.createElementNS(ns, 'tspan');
+          code.setAttribute('dx', '10');
+          code.setAttribute('font-size', '11');
+          code.setAttribute('font-weight', '400');
+          code.setAttribute('font-family', 'ui-monospace, monospace');
+          code.setAttribute('fill', subtitleColor);
+          code.textContent = entity.code;
+          title.appendChild(code);
+        }
+
+        svg.setAttribute('width', width);
+        svg.setAttribute('height', height);
+        svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+        svg.insertBefore(backgroundRect, svg.querySelector('defs').nextSibling);
+        svg.appendChild(title);
+        svg.appendChild(content);
+        return { svg: new XMLSerializer().serializeToString(svg), width, height, name: entity.name };
+      } finally {
+        host.remove();
+      }
+    }
+
+    function stateMachinePngBlob() {
+      const image = buildStateMachineImageSvg();
+      if (!image) return Promise.reject(new Error('No state machine on screen.'));
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => {
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.ceil(image.width * SM_IMAGE_SCALE);
+          canvas.height = Math.ceil(image.height * SM_IMAGE_SCALE);
+          const context = canvas.getContext('2d');
+          context.scale(SM_IMAGE_SCALE, SM_IMAGE_SCALE);
+          context.drawImage(img, 0, 0, image.width, image.height);
+          canvas.toBlob(blob => (blob ? resolve(blob) : reject(new Error('Could not create the image.'))), 'image/png');
+        };
+        img.onerror = () => reject(new Error('Could not draw the state machine.'));
+        img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(image.svg);
+      });
+    }
+
+    function stateMachineFileName(extension) {
+      const name = stateMachineImageSource ? slugify(stateMachineImageSource.entity.name) || 'entity' : 'entity';
+      return `${name}-state-machine.${extension}`;
+    }
+
+    function flashStateMachineButton(id, text) {
+      const button = document.getElementById(id);
+      if (!button) return;
+      const label = button.querySelector('[data-label]');
+      const original = label.textContent;
+      label.textContent = text;
+      setTimeout(() => { label.textContent = original; }, 1600);
+    }
+
+    async function copyStateMachineImage() {
+      try {
+        if (!navigator.clipboard || typeof ClipboardItem === 'undefined') throw new Error('unsupported');
+        // Pass the promise straight to ClipboardItem: Safari needs the write to start
+        // inside the click handler.
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': stateMachinePngBlob() })]);
+        flashStateMachineButton('btn-sm-copy', 'Copied');
+      } catch (error) {
+        console.warn('Copy image failed', error);
+        try {
+          downloadBlob(await stateMachinePngBlob(), stateMachineFileName('png'));
+          flashStateMachineButton('btn-sm-copy', 'Downloaded');
+        } catch (downloadError) {
+          window.alert(`Could not copy the image: ${downloadError.message}`);
+        }
+      }
+    }
+
+    async function downloadStateMachineImage(format) {
+      try {
+        if (format === 'svg') {
+          const image = buildStateMachineImageSvg();
+          if (!image) return;
+          downloadBlob(new Blob([image.svg], { type: 'image/svg+xml;charset=utf-8' }), stateMachineFileName('svg'));
+        } else {
+          downloadBlob(await stateMachinePngBlob(), stateMachineFileName('png'));
+        }
+      } catch (error) {
+        window.alert(`Could not export the image: ${error.message}`);
+      }
+    }
+
     function renderStateMachine() {
       const entity = currentEntities.find(candidate => candidate.id === stateMachineEntityId);
       const tabs = document.getElementById('sm-tabs');
@@ -2487,6 +2631,7 @@ page: Cart {sets: order.draft}
         usedTransitions: new Set(usage.transitions.keys()),
         createdBy
       });
+      stateMachineImageSource = { entity, layout };
       diagram.innerHTML = `<div class="p-2 min-w-max">${IAStateMachine.renderStateMachineSvg(layout, {
         onTransitionClick: 'selectStateMachineTransition',
         selectedTransition: selectedStateMachineTransition
@@ -3834,6 +3979,8 @@ page: Cart {sets: order.draft}
       selectStateMachineEntity,
       selectStateMachineTransition,
       openEntityUsage,
+      copyStateMachineImage,
+      downloadStateMachineImage,
       exportGlossaryMarkdown,
       focusDiagnostic,
       toggleTheme,
