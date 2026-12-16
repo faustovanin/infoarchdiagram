@@ -228,3 +228,167 @@ test('deprecating an alias names the term it belongs to', () => {
 test('documents without a glossary produce no diagnostics', () => {
   assert.deepEqual(parseDocument('page: A\n  button: Tomador').diagnostics, []);
 });
+
+// --- Phase 2: entities, states, transitions and sets: ---
+
+const LIFECYCLE = [
+  'persona: Negociador',
+  'entity: Negociação { code: Negotiation, description: "Acordo comercial" }',
+  '  state: Em aberto { code: OPEN, initial: true }',
+  '  state: Aguardando assinatura { code: AWAITING_SIGNATURE }',
+  '  state: Formalizada { id: formalizada, terminal: true }',
+  '  transition: em_aberto -> aguardando_assinatura { on: "aceite pelo cliente", personas: [Negociador] }',
+  '  transition: aguardando_assinatura -> formalizada { on: "assinado", creates: operacao.em_curso }',
+  'entity: Operação { id: operacao }',
+  '  state: Em curso',
+  '  state: Paga { terminal: true }',
+  '  transition: em_curso -> paga'
+].join('\n'); // 11 lines
+
+const flow = (...lines) => parseDocument(LIFECYCLE + '\n' + lines.join('\n'));
+
+test('entity blocks declare states and transitions and are not drawn', () => {
+  const { entities, nodes, diagnostics } = flow('page: Home');
+  assert.deepEqual(nodes.map(n => n.label), ['Home']);
+  assert.deepEqual(diagnostics, []);
+  const [negociacao, operacao] = entities;
+  assert.equal(negociacao.id, 'negociacao');
+  assert.equal(negociacao.code, 'Negotiation');
+  assert.deepEqual(negociacao.states.map(s => [s.id, s.code, s.initial, s.terminal]), [
+    ['em_aberto', 'OPEN', true, false],
+    ['aguardando_assinatura', 'AWAITING_SIGNATURE', false, false],
+    ['formalizada', '', false, true]
+  ]);
+  assert.deepEqual(negociacao.transitions.map(t => [t.from, t.to, t.on, t.personas]), [
+    ['em_aberto', 'aguardando_assinatura', 'aceite pelo cliente', ['Negociador']],
+    ['aguardando_assinatura', 'formalizada', 'assinado', []]
+  ]);
+  assert.deepEqual(negociacao.transitions[1].creates, [{ entity: 'operacao', state: 'em_curso' }]);
+  assert.equal(operacao.id, 'operacao');
+});
+
+test('sets: records state changes with the previous state taken from ancestors', () => {
+  const { nodes, diagnostics } = flow(
+    'page: Negociação {sets: negociacao.em_aberto}',
+    '  button: Aceite',
+    '    page: Termo {sets: negociacao.aguardando_assinatura}'
+  );
+  assert.deepEqual(diagnostics, []);
+  const [, , termo] = nodes;
+  assert.deepEqual(
+    termo.stateChanges.map(c => [c.entityName, c.fromName, c.stateName, c.valid, c.transition.on]),
+    [['Negociação', 'Em aberto', 'Aguardando assinatura', true, 'aceite pelo cliente']]
+  );
+  assert.equal(nodes[0].stateChanges[0].from, null);
+});
+
+test('a state change without a declared transition is reported on the node', () => {
+  const { nodes, diagnostics } = flow(
+    'page: A {sets: negociacao.em_aberto}',
+    '  page: B {sets: negociacao.formalizada}'
+  );
+  assert.deepEqual(diagnostics.map(d => [d.line, d.nodeIndex, d.message]), [
+    [13, 12, 'No declared transition for "Negociação": "Em aberto" → "Formalizada".']
+  ]);
+  assert.equal(nodes[1].stateChanges[0].valid, false);
+});
+
+test('without an ancestor state, any declared state is accepted', () => {
+  const { diagnostics } = flow('page: Monitoramento {sets: operacao.paga}');
+  assert.deepEqual(diagnostics, []);
+});
+
+test('setting the same state as the ancestor is not a transition', () => {
+  const { nodes, diagnostics } = flow('page: A {sets: negociacao.em_aberto}\n  page: B {sets: negociacao.em_aberto}');
+  assert.deepEqual(diagnostics, []);
+  assert.equal(nodes[1].stateChanges[0].transition, null);
+});
+
+test('creates: on a transition sets the linked entity state for descendants', () => {
+  const { diagnostics } = flow(
+    'page: A {sets: negociacao.aguardando_assinatura}',
+    '  page: B {sets: negociacao.formalizada}',
+    '    page: C {sets: operacao.paga}',
+    '    page: D {sets: operacao.em_curso}'
+  );
+  assert.deepEqual(diagnostics, []);
+});
+
+test('sets: accepts several entities, labels instead of ids, and reports bad references', () => {
+  const { nodes, diagnostics } = flow(
+    'page: A {sets: [Negociação.Em aberto, operacao.em_curso]}',
+    'page: B {sets: [nope.x, negociacao.nope, broken, negociacao.em_aberto, negociacao.formalizada]}'
+  );
+  assert.deepEqual(nodes[0].stateChanges.map(c => `${c.entity}.${c.state}`), ['negociacao.em_aberto', 'operacao.em_curso']);
+  assert.deepEqual(diagnostics.map(d => d.message), [
+    'sets: Unknown entity "nope" in "nope.x".',
+    'sets: Entity "Negociação" has no state "nope".',
+    'sets: "broken" must look like entity.state (e.g. negociacao.em_aberto).',
+    'sets: "Negociação" is set more than once on the same node.'
+  ]);
+});
+
+test('element references inherit sets:', () => {
+  const { nodes } = flow('element: Aceitar {id: accept, sets: negociacao.aguardando_assinatura}', 'page: X', '  button: {id: accept}');
+  assert.equal(nodes[2].stateChanges[0].state, 'aguardando_assinatura');
+});
+
+test('reports problems in entity declarations', () => {
+  const { diagnostics } = parseDocument([
+    'state: Solta',                                    // 1 outside entity
+    'entity: Lote',                                    // 2
+    '  state: Novo {initial: true}',                   // 3
+    '  state: Outro {initial: true}',                  // 4 second initial
+    '  state: Fim {terminal: true}',                   // 5
+    '  state: Esquecido',                              // 6 unreachable
+    '  state: Novo',                                   // 7 duplicate id
+    '  transition: novo -> fim',                       // 8
+    '  transition: novo -> fim',                       // 9 duplicate
+    '  transition: fim -> novo',                       // 10 from terminal
+    '  transition: novo -> inexistente',               // 11 unknown state
+    '  transition: sem seta',                          // 12 malformed
+    '  transition: novo -> outro {creates: x.y}',      // 13 unknown creates entity
+    '  page: Intrusa',                                 // 14 not allowed inside entity
+    'entity: Vazia'                                    // 15 no states
+  ].join('\n'));
+  assert.deepEqual(diagnostics.map(d => [d.line, d.message]), [
+    [1, '"state:" must be indented under an "entity:" declaration.'],
+    [4, 'Entity "Lote" has more than one initial state.'],
+    [6, 'State "Esquecido" of "Lote" is unreachable: it is not initial and no transition or creates leads to it.'],
+    [7, 'State id "novo" is declared more than once in "Lote".'],
+    [9, 'Transition "Novo" → "Fim" is declared more than once.'],
+    [10, '"Fim" is a terminal state but has an outgoing transition.'],
+    [11, 'Entity "Lote" has no state "inexistente".'],
+    [12, 'Transition "sem seta" must look like from_state -> to_state.'],
+    [13, 'creates: Unknown entity "x" in "x.y".'],
+    [14, 'Only "state:" and "transition:" lines belong inside an "entity:" declaration.'],
+    [15, 'Entity "Vazia" has no states.']
+  ]);
+});
+
+test('an entity block ends at the next line that is not indented under it', () => {
+  const { nodes, entities } = parseDocument('entity: E\n  state: S {initial: true}\npage: After\n  button: Child');
+  assert.deepEqual(nodes.map(n => n.label), ['After', 'Child']);
+  assert.equal(entities[0].states.length, 1);
+});
+
+test('entities appear in the glossary with their states; state names are protected from deprecation matches', () => {
+  const { glossaryEntries, diagnostics } = parseDocument([
+    'entity: Conta {code: Account}',
+    '  state: Conta aberta {initial: true, code: OPEN, deprecated: [Ativa]}',
+    'term: Aberta {deprecated: true}',
+    'page: Conta aberta',
+    'page: Conta ativa'
+  ].join('\n'));
+  const conta = glossaryEntries.find(e => e.name === 'Conta');
+  assert.equal(conta.category, 'Entity');
+  assert.deepEqual(conta.states, [{ name: 'Conta aberta', code: 'OPEN', initial: true, terminal: false, deprecated: false }]);
+  assert.deepEqual(diagnostics.map(d => [d.line, d.message]), [
+    [5, '"Ativa" is a deprecated term. Use "Conta aberta" instead.']
+  ]);
+});
+
+test('setting a deprecated state warns', () => {
+  const { diagnostics } = parseDocument('entity: E\n  state: Velho {initial: true, deprecated: true}\npage: P {sets: e.velho}');
+  assert.deepEqual(diagnostics.map(d => d.message), ['State "Velho" of "E" is deprecated.']);
+});

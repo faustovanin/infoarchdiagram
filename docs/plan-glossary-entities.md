@@ -1,6 +1,6 @@
 # Plan: glossary for agents + entity lifecycles
 
-Status: Phase 0 committed; Phase 1 done (uncommitted); Phase 2 next · Created 2026-12-16
+Status: Phases 0–1 committed; Phase 2 done (uncommitted); Phase 3 next · Created 2026-12-16
 
 ## Goals
 
@@ -95,6 +95,10 @@ flow: Negociação
   - If it finds none, it only warns when no declared transition leads into the new state.
   - It also warns on unknown entity or state ids.
 - Flow nodes get a badge like **Negociação → Aguardando assinatura**.
+- As built:
+  - Badges share the row under the card with the `#flag` pills, and turn amber when the change is invalid.
+  - A transition's `creates:` counts as an assignment for descendant nodes.
+  - A state marked `deprecated: true` warns only when a `sets:` targets it. A state's `deprecated: [old names]` also warns on those names in any text.
 
 ### 3. Workspace and `use:`
 

@@ -481,6 +481,10 @@
                       <div class="font-bold text-xs text-fuchsia-700 dark:text-fuchsia-300">🔢 Selector &amp; Cluster</div>
                       <div class="text-[10px] text-fuchsia-600/70 dark:text-fuchsia-400/70 mt-0.5">One-or-more paths &amp; grouped sets</div>
                     </button>
+                    <button onclick="loadTemplate('lifecycle')" class="p-2 bg-teal-50 hover:bg-teal-100 dark:bg-teal-950/40 dark:hover:bg-teal-950/80 border border-teal-100 dark:border-teal-900/50 rounded-xl text-left transition-colors">
+                      <div class="font-bold text-xs text-teal-700 dark:text-teal-300">🔁 Entity Lifecycle</div>
+                      <div class="text-[10px] text-teal-600/70 dark:text-teal-400/70 mt-0.5">Glossary, entity states &amp; transitions</div>
+                    </button>
                   </div>
                 </div>
               </div>
@@ -780,6 +784,29 @@ term: Proposta {deprecated: true, replacedBy: Negociação}
 
 flow: Revisão tomador     # warning: use "Cliente"</pre>
             <p class="text-xs mt-2">Any node whose label, comment, condition, action, personas or flags use a deprecated name gets a warning, with case and accents ignored. Warnings appear in the <span class="material-symbols-outlined text-amber-500 text-sm align-middle">warning</span> Problems panel, in the editor gutter and on the node.</p>
+          </div>
+
+          <div>
+            <h4 class="font-bold text-slate-900 dark:text-white mb-2 flex items-center font-sans">
+              <span class="bg-brand-100 text-brand-700 dark:bg-brand-950 dark:text-brand-300 w-5 h-5 rounded-full inline-flex items-center justify-center text-xs mr-2 font-bold">7</span>
+              Entities, States &amp; Transitions
+            </h4>
+            <p class="text-xs mb-2">Declare a business entity with <code class="text-indigo-500 font-semibold font-mono">entity:</code> and indent its <code class="text-indigo-500 font-semibold font-mono">state:</code> and <code class="text-indigo-500 font-semibold font-mono">transition:</code> lines under it. These lines are not drawn. Ids default to the label in lowercase, without accents, with spaces turned into <code>_</code> (for example, <code>Aguardando assinatura</code> → <code>aguardando_assinatura</code>).</p>
+            <ul class="list-disc pl-5 text-xs space-y-1.5 mb-3">
+              <li><strong>Entity:</strong> takes <code>id</code>, <code>code</code>, <code>aliases</code> and <code>description</code>.</li>
+              <li><strong>State:</strong> takes <code>id</code>, <code>code</code>, <code>initial: true</code>, <code>terminal: true</code>, <code>deprecated</code> and <code>description</code>.</li>
+              <li><strong>Transition:</strong> written as <code>from -&gt; to</code>. Takes <code>on</code> (the event), <code>personas</code> (who triggers it), <code>code</code> and <code>creates: entity.state</code> (starts a linked entity in that state).</li>
+            </ul>
+            <p class="text-xs mb-2">Any flow node can change an entity's state with <code class="text-indigo-500 font-semibold font-mono">sets: entity.state</code> (use a list to change several entities). The node gets a badge showing the change.</p>
+            <pre class="bg-slate-950 text-slate-100 p-3 rounded-lg text-xs leading-5">
+entity: Order {code: Order}
+  state: Draft {initial: true}
+  state: Paid {terminal: true}
+  transition: draft -> paid {on: "payment captured", personas: [Customer]}
+
+page: Cart {sets: order.draft}
+  page: Confirmation {sets: order.paid}</pre>
+            <p class="text-xs mt-2">The previous state is the nearest ancestor <code>sets:</code> for the same entity. States started by an ancestor's <code>creates:</code> count too. If no declared transition leads from the previous state to the new one, you get a warning. A node with no earlier state for that entity can set any declared state. Unknown references, unreachable states and terminal states with outgoing transitions are also flagged.</p>
           </div>
         </div>
 

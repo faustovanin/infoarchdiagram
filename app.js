@@ -102,7 +102,42 @@ page: Search
   selector: Search results
     page: Products {condition: "matches query"}
     page: Articles {condition: "matches query"}
-    page: People {condition: "matches query"}`
+    page: People {condition: "matches query"}`,
+
+      lifecycle: `title: Order Lifecycle
+persona: Customer
+persona: Support {deprecated: [Helpdesk]}
+
+term: Cart {code: cart, aliases: [Basket]}
+
+# Entities: states, and the transitions allowed between them
+entity: Order {code: Order, description: "A customer's confirmed purchase"}
+  state: Draft {code: DRAFT, initial: true}
+  state: Awaiting payment {code: AWAITING_PAYMENT}
+  state: Paid {code: PAID}
+  state: Cancelled {code: CANCELLED, terminal: true}
+  state: Shipped {code: SHIPPED, terminal: true}
+  transition: draft -> awaiting_payment {on: "checkout submitted", personas: [Customer]}
+  transition: awaiting_payment -> paid {on: "payment captured", creates: shipment.preparing}
+  transition: awaiting_payment -> cancelled {on: "payment declined"}
+  transition: paid -> shipped {on: "carrier pickup"}
+
+entity: Shipment {code: Shipment}
+  state: Preparing {code: PREPARING}
+  state: In transit {code: IN_TRANSIT}
+  state: Delivered {code: DELIVERED, terminal: true}
+  transition: preparing -> in_transit {on: "carrier pickup"}
+  transition: in_transit -> delivered {on: "proof of delivery"}
+
+# Flow steps change entity states with sets:
+page: Cart {sets: order.draft}
+  button: Checkout {personas: [Customer]}
+    page: Payment {sets: order.awaiting_payment}
+      decision: Payment approved?
+        page: Confirmation {condition: "yes", sets: order.paid}
+          page: Shipment tracking {sets: shipment.in_transit}
+        page: Payment declined {condition: "no", sets: order.cancelled}
+  button: Contact helpdesk {comment: "Deprecated term: shows a warning"}`
     };
 
     // --- State Variables ---
@@ -1373,6 +1408,23 @@ page: Search
       }
     }
 
+    // Badge for a sets: state change, e.g. "Order → Paid"
+    function renderStateChangePill(change) {
+      const details = [
+        `${change.entityName}: ${change.fromName ? `${change.fromName} → ` : ''}${change.stateName}`
+      ];
+      if (change.transition && change.transition.on) details.push(`On: ${change.transition.on}`);
+      if (change.transition && change.transition.personas.length > 0) details.push(`By: ${change.transition.personas.join(', ')}`);
+      if (!change.valid) details.push('No declared transition from the previous state');
+      const colors = change.valid
+        ? 'bg-teal-100 dark:bg-teal-950 text-teal-800 dark:text-teal-200 border-teal-300 dark:border-teal-800'
+        : 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-800';
+      return `<span class="inline-flex items-center gap-0.5 max-w-[200px] px-1 py-0.5 rounded border text-[8px] font-semibold font-sans ${colors}" title="${escapeHtml(details.join('\n'))}">
+        <span class="material-symbols-outlined text-[10px] leading-none">${change.valid ? 'swap_horiz' : 'warning'}</span>
+        <span class="truncate">${escapeHtml(change.entityName)} → ${escapeHtml(change.stateName)}</span>
+      </span>`;
+    }
+
     function renderGlossaryEntry(entry) {
       const pill = (text, classes) => `<span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${classes}">${escapeHtml(text)}</span>`;
       const nameClass = entry.deprecated
@@ -1392,6 +1444,16 @@ page: Search
       }
       if (entry.aliases && entry.aliases.length > 0) {
         details.push(`<p class="text-[11px] text-slate-500 dark:text-slate-400">Also: ${entry.aliases.map(escapeHtml).join(', ')}</p>`);
+      }
+      if (entry.states && entry.states.length > 0) {
+        const stateLabels = entry.states.map(state => {
+          const markers = [state.initial ? 'initial' : '', state.terminal ? 'terminal' : '', state.deprecated ? 'deprecated' : ''].filter(Boolean);
+          const code = state.code ? ` <code class="font-mono text-indigo-600 dark:text-indigo-300">${escapeHtml(state.code)}</code>` : '';
+          const suffix = markers.length > 0 ? ` <span class="text-slate-400">(${markers.join(', ')})</span>` : '';
+          const nameHtml = state.deprecated ? `<span class="line-through">${escapeHtml(state.name)}</span>` : escapeHtml(state.name);
+          return `<li>${nameHtml}${code}${suffix}</li>`;
+        });
+        details.push(`<div class="text-[11px] text-slate-500 dark:text-slate-400">States:<ul class="list-disc pl-4 mt-0.5">${stateLabels.join('')}</ul></div>`);
       }
       if (entry.replaces && entry.replaces.length > 0) {
         details.push(`<p class="text-[11px] text-slate-500 dark:text-slate-400">Replaces: <span class="line-through">${entry.replaces.map(escapeHtml).join(', ')}</span></p>`);
@@ -2053,9 +2115,11 @@ page: Search
 
       // Flags pill badges
       let flagsHtml = '';
-      if (node.flags && node.flags.length > 0) {
+      const stateChanges = node.stateChanges || [];
+      if ((node.flags && node.flags.length > 0) || stateChanges.length > 0) {
         flagsHtml = `<div class="flex flex-wrap gap-1">
-          ${node.flags.map(f => `<span class="bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 px-1 py-0.5 rounded text-[8px] font-medium tracking-wide font-sans">#${f}</span>`).join('')}
+          ${stateChanges.map(renderStateChangePill).join('')}
+          ${(node.flags || []).map(f => `<span class="bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 px-1 py-0.5 rounded text-[8px] font-medium tracking-wide font-sans">#${escapeHtml(f)}</span>`).join('')}
         </div>`;
       }
 
@@ -2151,7 +2215,7 @@ page: Search
              </div>
              ${sharedIndicatorHtml ? `<div class="absolute bottom-1.5 left-2">${sharedIndicatorHtml}</div>` : ''}
             </div>
-            ${flagsHtml ? `<div class="absolute -bottom-4 left-3 right-3">${flagsHtml}</div>` : ''}
+            ${flagsHtml ? `<div class="absolute left-3 right-3" style="top: ${node.height + 6}px">${flagsHtml}</div>` : ''}
             ${floatingCollapseBtnHtml ? `<div class="absolute top-1/2 right-1 z-30 -translate-y-1/2">${floatingCollapseBtnHtml}</div>` : ''}
           </div>
         `;

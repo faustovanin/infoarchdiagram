@@ -44,6 +44,12 @@
       deprecated: [], // names this declaration replaces (deprecated: [A, B])
       isDeprecated: false, // the declaration itself is deprecated (deprecated: true)
       replacedBy: '',
+      sets: [], // entity state changes: [entity.state, ...]
+      hasSetsSet: false,
+      on: '', // transition event
+      creates: [], // transition side effect: [entity.state, ...]
+      initial: false,
+      terminal: false,
       customIdSet: false,
       hasStatusSet: false,
       hasFlagsSet: false
@@ -187,6 +193,17 @@
         }
       } else if (key === 'replacedby' || key === 'replaced_by') {
         attributes.replacedBy = cleanAttributeValue(val);
+      } else if (key === 'sets') {
+        attributes.sets = parseFlagValues(val);
+        attributes.hasSetsSet = attributes.sets.length > 0;
+      } else if (key === 'on') {
+        attributes.on = cleanAttributeValue(val);
+      } else if (key === 'creates') {
+        attributes.creates = parseFlagValues(val);
+      } else if (key === 'initial') {
+        attributes.initial = cleanAttributeValue(val).toLowerCase() === 'true';
+      } else if (key === 'terminal') {
+        attributes.terminal = cleanAttributeValue(val).toLowerCase() === 'true';
       }
     });
 
@@ -239,7 +256,8 @@
    * deprecated: true (this name itself is deprecated) and replacedBy.
    */
   function createGlossary() {
-    return { entries: [], deprecations: [], diagnostics: [] };
+    // extraCanonicalNames: active names that are not glossary rows (entity state names).
+    return { entries: [], deprecations: [], diagnostics: [], extraCanonicalNames: [] };
   }
 
   function addGlossaryDeclaration(glossary, { category, name, attributes, line }) {
@@ -298,6 +316,10 @@
         if (key && !canonical.has(key)) canonical.set(key, entry);
       });
     });
+    glossary.extraCanonicalNames.forEach(name => {
+      const key = foldText(name).trim();
+      if (key && !canonical.has(key)) canonical.set(key, { name });
+    });
 
     const seenDeprecated = new Set();
     glossary.deprecations.forEach(dep => {
@@ -326,11 +348,11 @@
     if (glossary.deprecations.length === 0) return [];
 
     const protectedMatchers = [];
-    glossary.entries.forEach(entry => {
-      [entry.name, ...entry.aliases].forEach(name => {
-        const matcher = buildPhraseMatcher(name);
-        if (matcher) protectedMatchers.push(matcher);
-      });
+    const protectedNames = glossary.entries.flatMap(entry => [entry.name, ...entry.aliases])
+      .concat(glossary.extraCanonicalNames);
+    protectedNames.forEach(name => {
+      const matcher = buildPhraseMatcher(name);
+      if (matcher) protectedMatchers.push(matcher);
     });
     const deprecatedMatchers = glossary.deprecations
       .map(dep => ({ dep, matcher: buildPhraseMatcher(dep.name) }))
@@ -388,6 +410,227 @@
     return entries.sort((left, right) => left.name.localeCompare(right.name));
   }
 
+  // --- Entities, states and transitions ---------------------------------------
+
+  // "Aguardando assinatura" -> "aguardando_assinatura"
+  function slugify(value) {
+    return foldText(cleanAttributeValue(value)).replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  }
+
+  function declarationKind(cleanLine) {
+    const match = /^(entity|state|transition)\s*:/i.exec(cleanLine);
+    return match ? match[1].toLowerCase() : '';
+  }
+
+  function findEntity(entities, ref) {
+    const key = slugify(ref);
+    if (!key) return null;
+    return entities.find(entity => entity.id === cleanAttributeValue(ref) || entity.id === key) ||
+      entities.find(entity => [entity.name, ...entity.aliases].some(name => slugify(name) === key)) ||
+      null;
+  }
+
+  function findState(entity, ref) {
+    const key = slugify(ref);
+    if (!entity || !key) return null;
+    return entity.states.find(state => state.id === cleanAttributeValue(ref) || state.id === key) ||
+      entity.states.find(state => slugify(state.name) === key) ||
+      null;
+  }
+
+  // "negociacao.em_aberto" -> { entity, state } or { error }
+  function resolveStateRef(entities, ref) {
+    const raw = cleanAttributeValue(ref);
+    const dot = raw.indexOf('.');
+    if (dot <= 0 || dot === raw.length - 1) {
+      return { error: `"${raw}" must look like entity.state (e.g. negociacao.em_aberto).` };
+    }
+    const entity = findEntity(entities, raw.slice(0, dot));
+    if (!entity) return { error: `Unknown entity "${raw.slice(0, dot)}" in "${raw}".` };
+    const state = findState(entity, raw.slice(dot + 1));
+    if (!state) return { error: `Entity "${entity.name}" has no state "${raw.slice(dot + 1)}".` };
+    return { entity, state };
+  }
+
+  function createEntity(label, attributes, line) {
+    const name = cleanAttributeValue(label);
+    return {
+      id: attributes.customIdSet ? cleanAttributeValue(attributes.id) : slugify(name),
+      name,
+      code: attributes.code,
+      description: attributes.description || attributes.comment || '',
+      aliases: attributes.aliases,
+      line,
+      states: [],
+      transitions: []
+    };
+  }
+
+  function createState(label, attributes, line) {
+    const name = cleanAttributeValue(label);
+    return {
+      id: attributes.customIdSet ? cleanAttributeValue(attributes.id) : slugify(name),
+      name,
+      code: attributes.code,
+      description: attributes.description || attributes.comment || '',
+      initial: attributes.initial,
+      terminal: attributes.terminal,
+      deprecated: attributes.isDeprecated,
+      line
+    };
+  }
+
+  function createTransition(label, attributes, line) {
+    const parts = cleanAttributeValue(label).split(/\s*(?:->|→)\s*/);
+    return {
+      fromRef: parts.length === 2 ? parts[0] : '',
+      toRef: parts.length === 2 ? parts[1] : '',
+      malformed: parts.length !== 2 || !parts[0] || !parts[1],
+      label: cleanAttributeValue(label),
+      from: null, // state ids, resolved in validateEntities
+      to: null,
+      on: attributes.on,
+      personas: attributes.personas,
+      code: attributes.code,
+      createsRefs: attributes.creates,
+      creates: [], // [{ entity, state }] ids, resolved in validateEntities
+      line
+    };
+  }
+
+  // Resolves transition endpoints and reports declaration problems.
+  function validateEntities(entities, lineOffsets) {
+    const diagnostics = [];
+    const warn = (line, message) => diagnostics.push(makeDiagnostic(line - 1, lineOffsets, message));
+
+    const seenEntityIds = new Set();
+    entities.forEach(entity => {
+      if (seenEntityIds.has(entity.id)) warn(entity.line, `Entity id "${entity.id}" is declared more than once.`);
+      seenEntityIds.add(entity.id);
+      if (entity.states.length === 0) warn(entity.line, `Entity "${entity.name}" has no states.`);
+
+      const seenStateIds = new Set();
+      entity.states.forEach(state => {
+        if (seenStateIds.has(state.id)) warn(state.line, `State id "${state.id}" is declared more than once in "${entity.name}".`);
+        seenStateIds.add(state.id);
+      });
+      const initials = entity.states.filter(state => state.initial);
+      if (initials.length > 1) {
+        warn(initials[1].line, `Entity "${entity.name}" has more than one initial state.`);
+      }
+
+      const seenTransitions = new Set();
+      entity.transitions.forEach(transition => {
+        if (transition.malformed) {
+          warn(transition.line, `Transition "${transition.label}" must look like from_state -> to_state.`);
+          return;
+        }
+        const from = findState(entity, transition.fromRef);
+        const to = findState(entity, transition.toRef);
+        if (!from) warn(transition.line, `Entity "${entity.name}" has no state "${transition.fromRef}".`);
+        if (!to) warn(transition.line, `Entity "${entity.name}" has no state "${transition.toRef}".`);
+        if (!from || !to) return;
+        transition.from = from.id;
+        transition.to = to.id;
+        const key = `${from.id}->${to.id}`;
+        if (seenTransitions.has(key)) warn(transition.line, `Transition "${from.name}" → "${to.name}" is declared more than once.`);
+        seenTransitions.add(key);
+        if (from.terminal) warn(transition.line, `"${from.name}" is a terminal state but has an outgoing transition.`);
+      });
+    });
+
+    // creates: needs every entity declared first.
+    entities.forEach(entity => entity.transitions.forEach(transition => {
+      transition.createsRefs.forEach(ref => {
+        const resolved = resolveStateRef(entities, ref);
+        if (resolved.error) warn(transition.line, `creates: ${resolved.error}`);
+        else transition.creates.push({ entity: resolved.entity.id, state: resolved.state.id });
+      });
+    }));
+
+    // A state is reachable if it is initial, a transition target, or created by another entity.
+    entities.forEach(entity => entity.states.forEach(state => {
+      if (state.initial) return;
+      const reachedByTransition = entity.transitions.some(transition => transition.to === state.id);
+      const reachedByCreates = entities.some(other => other.transitions.some(transition =>
+        transition.creates.some(target => target.entity === entity.id && target.state === state.id)));
+      if (!reachedByTransition && !reachedByCreates) {
+        warn(state.line, `State "${state.name}" of "${entity.name}" is unreachable: it is not initial and no transition or creates leads to it.`);
+      }
+    }));
+
+    return diagnostics;
+  }
+
+  // Resolves each node's sets: and checks it against the declared transitions. The
+  // previous state is the nearest ancestor assignment for the same entity, including
+  // states created by an ancestor's transition (creates:).
+  function applyStateChanges(nodes, entities, lineOffsets) {
+    const diagnostics = [];
+    const warn = (node, message) => diagnostics.push(makeDiagnostic(node.index, lineOffsets, message, { nodeIndex: node.index }));
+
+    const previousStateFor = (node, entityId) => {
+      for (let current = node.parent; current; current = current.parent) {
+        if (current.stateAssignments && current.stateAssignments.has(entityId)) {
+          return current.stateAssignments.get(entityId);
+        }
+      }
+      return null;
+    };
+
+    nodes.forEach(node => {
+      node.stateChanges = [];
+      node.stateAssignments = new Map();
+      if (!node.sets || node.sets.length === 0) return;
+
+      node.sets.forEach(ref => {
+        const resolved = resolveStateRef(entities, ref);
+        if (resolved.error) {
+          warn(node, `sets: ${resolved.error}`);
+          return;
+        }
+        const { entity, state } = resolved;
+        if (node.stateAssignments.has(entity.id)) {
+          warn(node, `sets: "${entity.name}" is set more than once on the same node.`);
+          return;
+        }
+        if (state.deprecated) warn(node, `State "${state.name}" of "${entity.name}" is deprecated.`);
+
+        const fromId = previousStateFor(node, entity.id);
+        const from = fromId ? findState(entity, fromId) : null;
+        let transition = null;
+        let valid = true;
+        if (from && from.id !== state.id) {
+          transition = entity.transitions.find(candidate => candidate.from === from.id && candidate.to === state.id) || null;
+          if (!transition) {
+            valid = false;
+            warn(node, `No declared transition for "${entity.name}": "${from.name}" → "${state.name}".`);
+          }
+        }
+
+        node.stateAssignments.set(entity.id, state.id);
+        if (transition) {
+          transition.creates.forEach(target => {
+            if (!node.stateAssignments.has(target.entity)) node.stateAssignments.set(target.entity, target.state);
+          });
+        }
+
+        node.stateChanges.push({
+          entity: entity.id,
+          entityName: entity.name,
+          state: state.id,
+          stateName: state.name,
+          from: from ? from.id : null,
+          fromName: from ? from.name : '',
+          transition,
+          valid
+        });
+      });
+    });
+
+    return diagnostics;
+  }
+
   function isTermLine(cleanLine) {
     return /^term\s*:/i.test(cleanLine);
   }
@@ -426,6 +669,8 @@
    *   glossary         { entries, deprecations } declared via term:/persona:/element:
    *   glossaryEntries  [{ category, name, description, code, aliases, replaces,
    *                       deprecated, replacement, line }] sorted by name
+   *   entities         [{ id, name, code, description, aliases, line, states: [..],
+   *                       transitions: [{ from, to, on, personas, code, creates, line }] }]
    *   diagnostics      [{ severity, line, lineStart, lineEnd, message, nodeIndex? }]
    *                    warnings, e.g. deprecated terms used in nodes
    *   nodes            flat list of nodes in source order
@@ -451,6 +696,10 @@
     const declaredElements = {};
     const glossary = createGlossary();
     const explicitPersonaKeys = new Set();
+    const entities = [];
+    const entityBlockLines = new Set(); // line indices that belong to entity declarations
+    const declarationDiagnostics = [];
+    let currentEntity = null; // { entity, indent } while inside an entity: block
 
     // FIRST PASS: metadata (title:, persona:, term:) and the directory of declared elements.
     lines.forEach((rawLine, index) => {
@@ -458,6 +707,38 @@
       if (isSkippableLine(lineStr)) return;
 
       const cleanLine = lineStr.trim();
+      const indent = lineStr.match(/^(\s*)/)[1].length;
+      if (currentEntity && indent <= currentEntity.indent) currentEntity = null;
+
+      const kind = declarationKind(cleanLine);
+      if (kind || currentEntity) {
+        entityBlockLines.add(index);
+        const { label, rawAttr } = splitDeclaration(cleanLine) || { label: '', rawAttr: '' };
+        const attributes = parseAttributes(rawAttr, declaredPersonas);
+
+        if (kind === 'entity') {
+          const entity = createEntity(label, attributes, index + 1);
+          entities.push(entity);
+          currentEntity = { entity, indent };
+          addGlossaryDeclaration(glossary, { category: 'Entity', name: entity.name, attributes, line: index + 1 });
+        } else if (!currentEntity) {
+          declarationDiagnostics.push(makeDiagnostic(index, lineOffsets,
+            `"${kind}:" must be indented under an "entity:" declaration.`));
+        } else if (kind === 'state') {
+          const state = createState(label, attributes, index + 1);
+          currentEntity.entity.states.push(state);
+          glossary.extraCanonicalNames.push(state.name);
+          attributes.deprecated.forEach(oldName => glossary.deprecations.push({
+            category: 'State', name: oldName, replacement: state.name, description: '', line: index + 1
+          }));
+        } else if (kind === 'transition') {
+          currentEntity.entity.transitions.push(createTransition(label, attributes, index + 1));
+        } else {
+          declarationDiagnostics.push(makeDiagnostic(index, lineOffsets,
+            'Only "state:" and "transition:" lines belong inside an "entity:" declaration.'));
+        }
+        return;
+      }
 
       if (cleanLine.toLowerCase().startsWith('title:')) {
         title = cleanLine.substring(6).trim();
@@ -518,6 +799,8 @@
             action: attributes.action,
             hasStatusSet: attributes.hasStatusSet,
             hasFlagsSet: attributes.hasFlagsSet,
+            sets: attributes.sets,
+            hasSetsSet: attributes.hasSetsSet,
             glossaryAttributes: attributes,
             line: index + 1
           };
@@ -534,7 +817,7 @@
     // SECOND PASS: visual nodes, resolving references to declared elements.
     lines.forEach((rawLine, index) => {
       const lineStr = rawLine.replace(/\r/g, '');
-      if (isSkippableLine(lineStr)) return;
+      if (isSkippableLine(lineStr) || entityBlockLines.has(index)) return;
 
       const cleanLine = lineStr.trim();
       if (cleanLine.toLowerCase().startsWith('title:') || cleanLine.toLowerCase().startsWith('persona:') || isTermLine(cleanLine)) {
@@ -568,6 +851,7 @@
       let resolvedHref = attributes.href;
       let resolvedCondition = attributes.condition;
       let resolvedAction = attributes.action;
+      let resolvedSets = attributes.sets;
 
       if (attributes.customIdSet && declaredElements[attributes.id]) {
         const stored = declaredElements[attributes.id];
@@ -584,6 +868,7 @@
         if (!attributes.href && stored.href) resolvedHref = stored.href;
         if (!attributes.condition && stored.condition) resolvedCondition = stored.condition;
         if (!attributes.action && stored.action) resolvedAction = stored.action;
+        if (!attributes.hasSetsSet && stored.hasSetsSet) resolvedSets = stored.sets;
       } else if (label === '' && attributes.customIdSet) {
         resolvedLabel = `[${attributes.id}]`;
       }
@@ -602,6 +887,7 @@
         href: resolvedHref,
         condition: resolvedCondition,
         action: resolvedAction,
+        sets: resolvedSets,
         lineStart: lineOffsets[index].start,
         lineEnd: lineOffsets[index].end,
         hidden: true, // Collapsed branches must not leak undefined rendering parameters
@@ -611,10 +897,20 @@
     });
 
     validateGlossary(glossary, lineOffsets);
+    const entityDiagnostics = validateEntities(entities, lineOffsets);
+    glossary.entries.forEach(entry => {
+      if (entry.category !== 'Entity') return;
+      const entity = entities.find(candidate => foldText(candidate.name) === foldText(entry.name));
+      entry.states = entity ? entity.states.map(({ name, code, initial, terminal, deprecated }) => ({ name, code, initial, terminal, deprecated })) : [];
+    });
     const diagnostics = [
+      ...declarationDiagnostics,
       ...glossary.diagnostics,
+      ...entityDiagnostics,
       ...findDeprecatedUsages(nodes, glossary, lineOffsets)
-    ].sort((left, right) => left.line - right.line);
+    ];
+    const sortDiagnostics = () => diagnostics.sort((left, right) => left.line - right.line);
+    sortDiagnostics();
 
     const result = {
       title,
@@ -622,6 +918,7 @@
       elements: declaredElements,
       glossary: { entries: glossary.entries, deprecations: glossary.deprecations },
       glossaryEntries: buildGlossaryEntries(glossary, declaredPersonas, explicitPersonaKeys),
+      entities,
       diagnostics,
       nodes,
       rootNodes: [],
@@ -654,6 +951,10 @@
       assignPaths(rootNode, '');
     });
 
+    // State changes need the tree (previous state comes from ancestors).
+    diagnostics.push(...applyStateChanges(nodes, entities, lineOffsets));
+    sortDiagnostics();
+
     return result;
   }
 
@@ -664,6 +965,7 @@
     cleanAttributeValue,
     normalizePersonaValue,
     normalizeTagValue,
-    foldText
+    foldText,
+    slugify
   };
 });
