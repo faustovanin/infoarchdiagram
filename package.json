@@ -1,0 +1,8 @@
+{
+  "name": "infoarchdiagram",
+  "private": true,
+  "description": "Information Architecture Diagram Builder",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}
