@@ -324,6 +324,10 @@
     const seenDeprecated = new Set();
     glossary.deprecations.forEach(dep => {
       const key = foldText(dep.name).trim();
+      if (dep.source) {
+        seenDeprecated.add(key);
+        return;
+      }
       if (canonical.has(key)) {
         const active = canonical.get(key);
         const conflict = foldText(active.name).trim() === key ? 'an active term' : `an alias of "${active.name}"`;
@@ -403,7 +407,8 @@
     glossary.deprecations.forEach(dep => {
       entries.push({
         category: dep.category, name: dep.name, description: dep.description,
-        code: '', aliases: [], replaces: [], line: dep.line, deprecated: true, replacement: dep.replacement
+        code: '', aliases: [], replaces: [], line: dep.line, deprecated: true, replacement: dep.replacement,
+        source: dep.source || ''
       });
     });
 
@@ -505,6 +510,10 @@
 
     const seenEntityIds = new Set();
     entities.forEach(entity => {
+      if (entity.source) {
+        seenEntityIds.add(entity.id);
+        return;
+      }
       if (seenEntityIds.has(entity.id)) warn(entity.line, `Entity id "${entity.id}" is declared more than once.`);
       seenEntityIds.add(entity.id);
       if (entity.states.length === 0) warn(entity.line, `Entity "${entity.name}" has no states.`);
@@ -540,7 +549,7 @@
     });
 
     // creates: needs every entity declared first.
-    entities.forEach(entity => entity.transitions.forEach(transition => {
+    entities.filter(entity => !entity.source).forEach(entity => entity.transitions.forEach(transition => {
       transition.createsRefs.forEach(ref => {
         const resolved = resolveStateRef(entities, ref);
         if (resolved.error) warn(transition.line, `creates: ${resolved.error}`);
@@ -549,7 +558,7 @@
     }));
 
     // A state is reachable if it is initial, a transition target, or created by another entity.
-    entities.forEach(entity => entity.states.forEach(state => {
+    entities.filter(entity => !entity.source).forEach(entity => entity.states.forEach(state => {
       if (state.initial) return;
       const reachedByTransition = entity.transitions.some(transition => transition.to === state.id);
       const reachedByCreates = entities.some(other => other.transitions.some(transition =>
@@ -631,6 +640,105 @@
     return diagnostics;
   }
 
+  // --- use: imports -----------------------------------------------------------
+
+  function isUseLine(cleanLine) {
+    return /^use\s*:/i.test(cleanLine);
+  }
+
+  function emptyExports() {
+    return {
+      personas: new Map(),
+      explicitPersonaKeys: new Set(),
+      elements: {},
+      entries: [],
+      deprecations: [],
+      extraCanonicalNames: [],
+      entities: []
+    };
+  }
+
+  function cloneEntity(entity, source) {
+    return {
+      ...entity,
+      aliases: [...entity.aliases],
+      states: entity.states.map(state => ({ ...state })),
+      transitions: entity.transitions.map(transition => ({
+        ...transition,
+        personas: [...transition.personas],
+        creates: transition.creates.map(target => ({ ...target }))
+      })),
+      source: entity.source || source
+    };
+  }
+
+  // Adds one parsed document's declarations to the accumulated imports. Items keep
+  // the file they were first declared in as their source.
+  function mergeExports(target, exported, source) {
+    exported.personas.forEach((persona, key) => {
+      if (!target.personas.has(key)) target.personas.set(key, { ...persona });
+    });
+    exported.explicitPersonaKeys.forEach(key => target.explicitPersonaKeys.add(key));
+    Object.entries(exported.elements).forEach(([id, element]) => {
+      if (!target.elements[id]) target.elements[id] = { ...element, source: element.source || source };
+    });
+    exported.entries.forEach(entry => target.entries.push({
+      ...entry,
+      aliases: [...entry.aliases],
+      replaces: [...entry.replaces],
+      source: entry.source || source
+    }));
+    exported.deprecations.forEach(dep => target.deprecations.push({ ...dep, source: dep.source || source }));
+    target.extraCanonicalNames.push(...exported.extraCanonicalNames);
+    exported.entities.forEach(entity => target.entities.push(cloneEntity(entity, source)));
+  }
+
+  // Resolves use: lines through options.resolveUse(ref, fromPath) -> { path, text } | null
+  // and parses each used document for its declarations (recursively, without cycles).
+  function collectImports(lines, lineOffsets, options) {
+    const imports = emptyExports();
+    const diagnostics = [];
+    const sources = [];
+    const visiting = options.visiting || new Set(options.path ? [options.path] : []);
+
+    lines.forEach((rawLine, index) => {
+      const cleanLine = rawLine.replace(/\r/g, '').trim();
+      if (!isUseLine(cleanLine)) return;
+
+      const ref = cleanAttributeValue(cleanLine.slice(cleanLine.indexOf(':') + 1));
+      const warn = message => diagnostics.push(makeDiagnostic(index, lineOffsets, message));
+      if (!ref) {
+        warn('"use:" needs a file name, e.g. use: glossary.txt');
+        return;
+      }
+
+      const resolved = options.resolveUse ? options.resolveUse(ref, options.path || '') : null;
+      if (!resolved) {
+        warn(`Cannot find "${ref}" in the workspace. Open its folder or load it as a document.`);
+        return;
+      }
+      if (visiting.has(resolved.path)) {
+        warn(`"${ref}" is already being imported (circular use:).`);
+        return;
+      }
+
+      const used = parseDocument(resolved.text, {
+        path: resolved.path,
+        resolveUse: options.resolveUse,
+        visiting: new Set([...visiting, resolved.path])
+      });
+      mergeExports(imports, used.exports, resolved.path);
+      sources.push(resolved.path, ...used.sources.filter(path => !sources.includes(path)));
+
+      const ownProblems = used.diagnostics.length + (used.error ? 1 : 0);
+      if (ownProblems > 0) {
+        warn(`"${resolved.path}" has ${ownProblems} problem${ownProblems === 1 ? '' : 's'} of its own. Open it to see them.`);
+      }
+    });
+
+    return { imports, diagnostics, sources: [...new Set(sources)] };
+  }
+
   function isTermLine(cleanLine) {
     return /^term\s*:/i.test(cleanLine);
   }
@@ -672,13 +780,19 @@
    *   entities         [{ id, name, code, description, aliases, line, states: [..],
    *                       transitions: [{ from, to, on, personas, code, creates, line }] }]
    *   diagnostics      [{ severity, line, lineStart, lineEnd, message, nodeIndex? }]
+   *   sources          workspace paths imported through use: (recursively)
+   *   exports          declarations other documents get when they use: this one
+   *
+   * Options:
+   *   path             this document's workspace path (for relative use: paths)
+   *   resolveUse       (ref, fromPath) => { path, text } | null
    *                    warnings, e.g. deprecated terms used in nodes
    *   nodes            flat list of nodes in source order
    *   rootNodes        top-level nodes; each node has children/parent/pathId
    *   error            null, or { line, message } for the last malformed line.
    *                    When set, nodes/rootNodes hold what was parsed but no tree is built.
    */
-  function parseDocument(text) {
+  function parseDocument(text, options = {}) {
     const lines = String(text || '').split('\n');
     const nodes = [];
     let error = null;
@@ -692,13 +806,19 @@
     });
 
     let title = 'Untitled Diagram';
-    const declaredPersonas = new Map();
-    const declaredElements = {};
+
+    // Declarations from use: files come first; local ones are added on top.
+    const { imports, diagnostics: importDiagnostics, sources } = collectImports(lines, lineOffsets, options);
+    const declaredPersonas = imports.personas;
+    const declaredElements = imports.elements;
     const glossary = createGlossary();
-    const explicitPersonaKeys = new Set();
-    const entities = [];
+    glossary.entries.push(...imports.entries);
+    glossary.deprecations.push(...imports.deprecations);
+    glossary.extraCanonicalNames.push(...imports.extraCanonicalNames);
+    const explicitPersonaKeys = imports.explicitPersonaKeys;
+    const entities = imports.entities;
     const entityBlockLines = new Set(); // line indices that belong to entity declarations
-    const declarationDiagnostics = [];
+    const declarationDiagnostics = [...importDiagnostics];
     let currentEntity = null; // { entity, indent } while inside an entity: block
 
     // FIRST PASS: metadata (title:, persona:, term:) and the directory of declared elements.
@@ -707,6 +827,7 @@
       if (isSkippableLine(lineStr)) return;
 
       const cleanLine = lineStr.trim();
+      if (isUseLine(cleanLine)) return;
       const indent = lineStr.match(/^(\s*)/)[1].length;
       if (currentEntity && indent <= currentEntity.indent) currentEntity = null;
 
@@ -809,7 +930,7 @@
     });
 
     Object.values(declaredElements)
-      .filter(item => item.type === 'element' && item.label)
+      .filter(item => item.type === 'element' && item.label && !item.source)
       .forEach(item => addGlossaryDeclaration(glossary, {
         category: 'Element', name: item.label, attributes: item.glossaryAttributes, line: item.line
       }));
@@ -820,7 +941,7 @@
       if (isSkippableLine(lineStr) || entityBlockLines.has(index)) return;
 
       const cleanLine = lineStr.trim();
-      if (cleanLine.toLowerCase().startsWith('title:') || cleanLine.toLowerCase().startsWith('persona:') || isTermLine(cleanLine)) {
+      if (cleanLine.toLowerCase().startsWith('title:') || cleanLine.toLowerCase().startsWith('persona:') || isTermLine(cleanLine) || isUseLine(cleanLine)) {
         return;
       }
 
@@ -920,6 +1041,16 @@
       glossaryEntries: buildGlossaryEntries(glossary, declaredPersonas, explicitPersonaKeys),
       entities,
       diagnostics,
+      sources, // workspace paths pulled in through use: (recursively)
+      exports: {
+        personas: declaredPersonas,
+        explicitPersonaKeys,
+        elements: declaredElements,
+        entries: glossary.entries,
+        deprecations: glossary.deprecations,
+        extraCanonicalNames: glossary.extraCanonicalNames,
+        entities
+      },
       nodes,
       rootNodes: [],
       error

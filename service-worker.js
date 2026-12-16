@@ -1,5 +1,7 @@
 const DRAFT_CACHE_NAME = 'infoarchdiagram-drafts-v1';
 const DRAFT_CACHE_KEY = new URL('__draft__/current', self.registration.scope).toString();
+// Browser workspace: every document kept in the browser, plus the active one.
+const WORKSPACE_CACHE_KEY = new URL('__draft__/workspace', self.registration.scope).toString();
 
 self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting());
@@ -39,6 +41,19 @@ async function loadDraft() {
   return response.json();
 }
 
+async function saveWorkspace(workspace) {
+  const cache = await caches.open(DRAFT_CACHE_NAME);
+  const body = JSON.stringify({ workspace: workspace || null, updatedAt: Date.now() });
+  await cache.put(WORKSPACE_CACHE_KEY, new Response(body, { headers: { 'Content-Type': 'application/json' } }));
+  return { saved: true };
+}
+
+async function loadWorkspace() {
+  const cache = await caches.open(DRAFT_CACHE_NAME);
+  const response = await cache.match(WORKSPACE_CACHE_KEY);
+  return response ? response.json() : { workspace: null, updatedAt: null };
+}
+
 async function clearDraft() {
   const cache = await caches.open(DRAFT_CACHE_NAME);
   await cache.delete(DRAFT_CACHE_KEY);
@@ -66,6 +81,14 @@ self.addEventListener('message', (event) => {
         case 'load-draft': {
           const result = await loadDraft();
           respond({ ok: true, payload: result });
+          break;
+        }
+        case 'save-workspace': {
+          respond({ ok: true, payload: await saveWorkspace(payload && payload.workspace) });
+          break;
+        }
+        case 'load-workspace': {
+          respond({ ok: true, payload: await loadWorkspace() });
           break;
         }
         case 'clear-draft': {

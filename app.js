@@ -178,7 +178,26 @@ page: Cart {sets: order.draft}
     const idColorCache = {};
 
     const DRAFT_SAVE_DELAY_MS = 300;
-    const LOCAL_DRAFT_STORAGE_KEY = `infoarchdiagram-draft:${window.location.pathname}`;
+    const LOCAL_DRAFT_STORAGE_KEY = `infoarchdiagram-draft:${window.location.pathname}`; // legacy single draft
+    const LOCAL_WORKSPACE_STORAGE_KEY = `infoarchdiagram-workspace:${window.location.pathname}`;
+    const FOLDER_STORAGE_KEY = 'folder';
+    const FOLDER_POLL_INTERVAL_MS = 3000;
+    const WS = window.IAWorkspace;
+
+    // Documents being edited. 'browser' mode keeps them in browser storage; 'folder' mode
+    // reads and writes files in a folder picked with the File System Access API.
+    // doc: { path, text, savedText, handle, lastModified, conflict, diskText, diskLastModified }
+    const workspace = {
+      mode: 'browser',
+      docs: [],
+      activePath: null,
+      dirHandle: null,
+      folderName: '',
+      pendingFolder: null, // remembered folder that needs permission again: { handle, activePath }
+      listOpen: true,
+      sources: new Set(), // paths the active document pulls in through use:
+      refreshing: false
+    };
 
     // --- Dom Elements ---
     const diagramSvg = document.getElementById('diagramSvg');
@@ -195,17 +214,6 @@ page: Cart {sets: order.draft}
       return window.location.protocol === 'file:' || !('serviceWorker' in navigator);
     }
 
-    function saveDraftToLocalStorage(text) {
-      try {
-        localStorage.setItem(LOCAL_DRAFT_STORAGE_KEY, JSON.stringify({
-          text: typeof text === 'string' ? text : '',
-          updatedAt: Date.now()
-        }));
-      } catch (error) {
-        console.warn('Local draft saving failed.', error);
-      }
-    }
-
     function loadDraftFromLocalStorage() {
       try {
         const raw = localStorage.getItem(LOCAL_DRAFT_STORAGE_KEY);
@@ -219,14 +227,6 @@ page: Cart {sets: order.draft}
       }
     }
 
-    function clearDraftFromLocalStorage() {
-      try {
-        localStorage.removeItem(LOCAL_DRAFT_STORAGE_KEY);
-      } catch (error) {
-        console.warn('Local draft clearing failed.', error);
-      }
-    }
-
     function isFoldableEditorLine(line) {
       const trimmed = line.trim();
       return Boolean(trimmed) && !trimmed.startsWith('#') && !trimmed.startsWith('//');
@@ -234,7 +234,7 @@ page: Cart {sets: order.draft}
 
     function isEditorMetadataLine(line) {
       const trimmed = line.trim().toLowerCase();
-      return trimmed.startsWith('title:') || trimmed.startsWith('persona:') || /^term\s*:/.test(trimmed);
+      return trimmed.startsWith('title:') || trimmed.startsWith('persona:') || /^(term|use)\s*:/.test(trimmed);
     }
 
     function isEditorHierarchyLine(line) {
@@ -490,6 +490,8 @@ page: Cart {sets: order.draft}
 
     function renderEditorText() {
       if (!syntaxInput || !lineNumbersContent) return;
+      // Re-renders (resize, gutter updates) must not overwrite text still being typed.
+      if (hasPendingEditorInput) fullSyntaxText = syntaxInput.value;
 
       const selectionStart = syntaxInput.selectionStart;
       const selectionEnd = syntaxInput.selectionEnd;
@@ -547,6 +549,9 @@ page: Cart {sets: order.draft}
     }
 
     function setFullSyntaxText(text) {
+      // A programmatic change (switching documents, templates, reloads) wins over pending typing.
+      clearTimeout(typingTimer);
+      hasPendingEditorInput = false;
       fullSyntaxText = String(text ?? '');
       collapsedTextLines.clear();
       renderEditorText();
@@ -602,27 +607,264 @@ page: Cart {sets: order.draft}
       return serviceWorkerReadyPromise;
     }
 
+    // --- Workspace -------------------------------------------------------------
+
+    function getActiveDoc() {
+      return workspace.docs.find(doc => doc.path === workspace.activePath) || null;
+    }
+
+    function createDoc(path, text = '', extra = {}) {
+      return { path, text, savedText: text, handle: null, lastModified: null, conflict: null, ...extra };
+    }
+
+    function isDocDirty(doc) {
+      return workspace.mode === 'folder' && doc.text !== doc.savedText;
+    }
+
+    function syncActiveDocFromEditor() {
+      const doc = getActiveDoc();
+      if (doc) doc.text = fullSyntaxText;
+    }
+
+    // Resolver handed to the parser for use: lines (reads unsaved text too).
+    function resolveUse(ref, fromPath) {
+      const path = WS.resolveWorkspacePath(fromPath, ref, workspace.docs.map(doc => doc.path));
+      if (!path) return null;
+      const doc = workspace.docs.find(candidate => candidate.path === path);
+      return { path, text: doc.text };
+    }
+
+    function resetViewStateForNewDocument() {
+      selectedNodePathId = null;
+      collapsedPaths.clear();
+      selectedPersona = 'all';
+      selectedTag = 'all';
+    }
+
+    function showDocument(path) {
+      const doc = workspace.docs.find(candidate => candidate.path === path);
+      if (!doc) return;
+      workspace.activePath = doc.path;
+      setFullSyntaxText(doc.text);
+      resetViewStateForNewDocument();
+      parseAndRender();
+      resetZoom();
+    }
+
+    function switchToDocument(path) {
+      if (path === workspace.activePath) return;
+      syncActiveDocFromEditor();
+      showDocument(path);
+      persistDraftNow();
+    }
+
+    function switchToDocumentAt(index) {
+      const doc = workspace.docs[index];
+      if (doc) switchToDocument(doc.path);
+    }
+
+    function addDocument(path, text) {
+      const doc = createDoc(WS.uniqueDocumentName(workspace.docs.map(d => d.path), path), text);
+      workspace.docs.push(doc);
+      workspace.docs.sort((left, right) => left.path.localeCompare(right.path));
+      return doc;
+    }
+
+    async function newDocument() {
+      const suggested = WS.uniqueDocumentName(workspace.docs.map(doc => doc.path), 'untitled.txt');
+      const name = window.prompt('Name of the new document', suggested);
+      if (!name || !WS.normalizePath(name)) return;
+      let path = WS.normalizePath(name);
+      if (!WS.isDocumentName(path)) path += '.txt';
+      if (workspace.docs.some(doc => doc.path === path)) {
+        window.alert(`"${path}" already exists.`);
+        return;
+      }
+
+      syncActiveDocFromEditor();
+      const doc = addDocument(path, '');
+      if (workspace.mode === 'folder') {
+        try {
+          doc.handle = await WS.getFileHandleAtPath(workspace.dirHandle, doc.path, true);
+          doc.lastModified = (await WS.readFileHandle(doc.handle)).lastModified;
+        } catch (error) {
+          workspace.docs = workspace.docs.filter(candidate => candidate !== doc);
+          window.alert(`Could not create "${doc.path}": ${error.message}`);
+          return;
+        }
+      }
+      showDocument(doc.path);
+      persistDraftNow();
+    }
+
+    function renameDocumentAt(index) {
+      const doc = workspace.docs[index];
+      if (!doc || workspace.mode !== 'browser') return;
+      const name = window.prompt('Rename document', doc.path);
+      if (!name || !WS.normalizePath(name)) return;
+      let path = WS.normalizePath(name);
+      if (!WS.isDocumentName(path)) path += '.txt';
+      if (path === doc.path) return;
+      if (workspace.docs.some(candidate => candidate.path === path)) {
+        window.alert(`"${path}" already exists.`);
+        return;
+      }
+      if (workspace.activePath === doc.path) workspace.activePath = path;
+      doc.path = path;
+      workspace.docs.sort((left, right) => left.path.localeCompare(right.path));
+      parseAndRender();
+      persistDraftNow();
+    }
+
+    function removeDocumentAt(index) {
+      const doc = workspace.docs[index];
+      if (!doc || workspace.mode !== 'browser') return;
+      if (doc.text.trim() && !window.confirm(`Remove "${doc.path}" from this browser? Use Save File first if you need a copy.`)) return;
+
+      syncActiveDocFromEditor();
+      workspace.docs = workspace.docs.filter(candidate => candidate !== doc);
+      if (workspace.docs.length === 0) workspace.docs.push(createDoc('untitled.txt'));
+      if (workspace.activePath === doc.path || !getActiveDoc()) {
+        showDocument(workspace.docs[0].path);
+      } else {
+        parseAndRender();
+      }
+      persistDraftNow();
+    }
+
+    function toggleWorkspaceList() {
+      workspace.listOpen = !workspace.listOpen;
+      renderWorkspacePanel();
+    }
+
+    function renderWorkspacePanel() {
+      const title = document.getElementById('workspace-title');
+      const icon = document.getElementById('workspace-icon');
+      const chevron = document.getElementById('workspace-chevron');
+      const list = document.getElementById('workspace-list');
+      const activeName = document.getElementById('active-document-name');
+      if (!title || !list) return;
+
+      const isFolder = workspace.mode === 'folder';
+      title.textContent = isFolder ? workspace.folderName : 'Browser workspace';
+      title.title = isFolder
+        ? 'Files in the folder you opened. Save writes back to disk.'
+        : 'Documents kept in this browser. Save File downloads a copy.';
+      if (icon) icon.textContent = isFolder ? 'folder_open' : 'inventory_2';
+      if (chevron) chevron.textContent = workspace.listOpen ? 'expand_less' : 'expand_more';
+
+      const supportsFolders = 'showDirectoryPicker' in window;
+      document.getElementById('btn-open-folder')?.classList.toggle('hidden', !supportsFolders || isFolder);
+      document.getElementById('btn-close-folder')?.classList.toggle('hidden', !isFolder);
+      const reopen = document.getElementById('btn-reopen-folder');
+      if (reopen) {
+        const showReopen = !isFolder && Boolean(workspace.pendingFolder);
+        reopen.classList.toggle('hidden', !showReopen);
+        if (showReopen) reopen.querySelector('span:last-child').textContent = workspace.pendingFolder.handle.name;
+      }
+
+      const activeDoc = getActiveDoc();
+      if (activeName) {
+        activeName.textContent = activeDoc ? activeDoc.path : 'Diagram Syntax';
+        activeName.title = activeDoc ? activeDoc.path : '';
+      }
+
+      list.classList.toggle('hidden', !workspace.listOpen);
+      list.innerHTML = workspace.docs.map((doc, index) => {
+        const isActive = doc.path === workspace.activePath;
+        const folder = WS.dirname(doc.path);
+        const markers = [];
+        if (workspace.sources.has(doc.path)) {
+          markers.push('<span class="material-symbols-outlined text-[13px] text-teal-500" title="Used by the open document (use:)">link</span>');
+        }
+        if (doc.conflict) {
+          markers.push('<span class="material-symbols-outlined text-[13px] text-amber-500" title="Changed on disk while you had unsaved edits">sync_problem</span>');
+        }
+        if (isDocDirty(doc)) {
+          markers.push('<span class="w-1.5 h-1.5 rounded-full bg-amber-500" title="Unsaved changes"></span>');
+        }
+        const browserActions = workspace.mode === 'browser' ? `
+          <button type="button" onclick="event.stopPropagation(); renameDocumentAt(${index})" class="hidden group-hover:inline-flex material-symbols-outlined text-[13px] text-slate-400 hover:text-brand-500" title="Rename">edit</button>
+          <button type="button" onclick="event.stopPropagation(); removeDocumentAt(${index})" class="hidden group-hover:inline-flex material-symbols-outlined text-[13px] text-slate-400 hover:text-rose-500" title="Remove from browser">close</button>` : '';
+        return `
+          <div onclick="switchToDocumentAt(${index})" class="group flex items-center gap-1.5 px-3 py-1 cursor-pointer ${isActive ? 'bg-indigo-50 dark:bg-slate-700/70 text-brand-700 dark:text-white font-semibold' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700/40'}" title="${escapeHtml(doc.path)}">
+            <span class="material-symbols-outlined text-[14px] ${isActive ? 'text-brand-500' : 'text-slate-400'}">description</span>
+            <span class="truncate grow">${folder ? `<span class="text-slate-400 font-normal">${escapeHtml(folder)}/</span>` : ''}${escapeHtml(WS.basename(doc.path))}</span>
+            ${markers.join('')}
+            ${browserActions}
+          </div>`;
+      }).join('');
+
+      renderConflictBanner();
+    }
+
+    function renderConflictBanner() {
+      const banner = document.getElementById('workspace-conflict');
+      const doc = getActiveDoc();
+      if (!banner) return;
+      const show = Boolean(doc && doc.conflict);
+      banner.classList.toggle('hidden', !show);
+      if (show) {
+        document.getElementById('workspace-conflict-message').textContent = doc.conflict === 'deleted'
+          ? `"${doc.path}" was deleted on disk. Save to recreate it.`
+          : `"${doc.path}" changed on disk while you had unsaved edits.`;
+        document.getElementById('btn-conflict-reload').classList.toggle('hidden', doc.conflict === 'deleted');
+      }
+    }
+
+    function resolveConflict(choice) {
+      const doc = getActiveDoc();
+      if (!doc || !doc.conflict) return;
+      if (choice === 'reload' && doc.conflict === 'changed') {
+        doc.text = doc.savedText = doc.diskText;
+        doc.lastModified = doc.diskLastModified;
+        doc.conflict = null;
+        setFullSyntaxText(doc.text);
+      } else {
+        // Keep mine: the next save overwrites the disk version without asking again.
+        if (doc.conflict === 'changed') doc.lastModified = doc.diskLastModified;
+        doc.conflict = null;
+      }
+      parseAndRender();
+    }
+
+    // --- Browser workspace persistence ---
+
+    function getBrowserWorkspaceSnapshot() {
+      return {
+        version: 1,
+        docs: workspace.docs.map(doc => ({ path: doc.path, text: doc.text })),
+        activePath: workspace.activePath
+      };
+    }
+
     function persistDraftNow() {
       if (isRestoringDraft) return Promise.resolve();
+      syncActiveDocFromEditor();
 
-      const currentText = fullSyntaxText;
+      if (workspace.mode === 'folder') {
+        // Files are saved explicitly; only remember which folder and file are open.
+        if (persistDraftNow.lastFolder === workspace.dirHandle && persistDraftNow.lastPath === workspace.activePath) {
+          return Promise.resolve();
+        }
+        persistDraftNow.lastFolder = workspace.dirHandle;
+        persistDraftNow.lastPath = workspace.activePath;
+        return WS.kvSet(FOLDER_STORAGE_KEY, { handle: workspace.dirHandle, activePath: workspace.activePath })
+          .catch(error => console.warn('Remembering the folder failed.', error));
+      }
+
+      const snapshot = getBrowserWorkspaceSnapshot();
       if (shouldUseLocalDraftStorage()) {
-        if (!currentText.trim()) {
-          clearDraftFromLocalStorage();
-        } else {
-          saveDraftToLocalStorage(currentText);
+        try {
+          localStorage.setItem(LOCAL_WORKSPACE_STORAGE_KEY, JSON.stringify(snapshot));
+        } catch (error) {
+          console.warn('Workspace saving failed.', error);
         }
         return Promise.resolve();
       }
 
-      if (!currentText.trim()) {
-        return sendServiceWorkerMessage('clear-draft').catch((error) => {
-          console.warn('Draft clearing failed.', error);
-        });
-      }
-
-      return sendServiceWorkerMessage('save-draft', { text: currentText }).catch((error) => {
-        console.warn('Draft saving failed.', error);
+      return sendServiceWorkerMessage('save-workspace', { workspace: snapshot }).catch((error) => {
+        console.warn('Workspace saving failed.', error);
       });
     }
 
@@ -635,35 +877,243 @@ page: Cart {sets: order.draft}
       }, DRAFT_SAVE_DELAY_MS);
     }
 
-    async function restoreDraftFromServiceWorker() {
-      if (shouldUseLocalDraftStorage()) {
-        const payload = loadDraftFromLocalStorage();
-        if (!payload || typeof payload.text !== 'string' || !payload.text.trim()) {
-          return;
-        }
+    async function loadBrowserWorkspace() {
+      let snapshot = null;
+      let legacyText = '';
 
-        isRestoringDraft = true;
-        setFullSyntaxText(payload.text);
-        isRestoringDraft = false;
-        return;
+      if (shouldUseLocalDraftStorage()) {
+        try {
+          snapshot = JSON.parse(localStorage.getItem(LOCAL_WORKSPACE_STORAGE_KEY) || 'null');
+        } catch (error) {
+          console.warn('Workspace restore failed.', error);
+        }
+        if (!snapshot) legacyText = (loadDraftFromLocalStorage() || {}).text || '';
+      } else {
+        try {
+          const payload = await sendServiceWorkerMessage('load-workspace');
+          snapshot = payload && payload.workspace;
+        } catch (error) {
+          console.warn('Workspace restore failed.', error);
+        }
+        if (!snapshot) {
+          try {
+            const payload = await sendServiceWorkerMessage('load-draft');
+            legacyText = (payload && payload.text) || '';
+          } catch (error) {
+            console.warn('Draft restore failed.', error);
+          }
+        }
       }
 
-      try {
-        const payload = await sendServiceWorkerMessage('load-draft');
-        if (!payload || typeof payload.text !== 'string' || !payload.text.trim()) {
-          return;
-        }
+      const docs = snapshot && Array.isArray(snapshot.docs)
+        ? snapshot.docs.filter(doc => doc && typeof doc.path === 'string' && typeof doc.text === 'string')
+        : [];
+      workspace.mode = 'browser';
+      workspace.dirHandle = null;
+      workspace.folderName = '';
+      workspace.docs = docs.length > 0
+        ? docs.map(doc => createDoc(WS.normalizePath(doc.path) || 'untitled.txt', doc.text))
+        : [createDoc('untitled.txt', legacyText)];
+      workspace.activePath = workspace.docs.some(doc => doc.path === (snapshot && snapshot.activePath))
+        ? snapshot.activePath
+        : workspace.docs[0].path;
+    }
 
-        isRestoringDraft = true;
-        setFullSyntaxText(payload.text);
-      } catch (error) {
-        console.warn('Draft restore failed.', error);
+    async function restoreDraftFromServiceWorker() {
+      isRestoringDraft = true;
+      try {
+        let folderRecord = null;
+        if ('showDirectoryPicker' in window) {
+          folderRecord = await WS.kvGet(FOLDER_STORAGE_KEY).catch(() => null);
+        }
+        if (folderRecord && folderRecord.handle) {
+          const permission = await folderRecord.handle.queryPermission({ mode: 'readwrite' }).catch(() => 'denied');
+          if (permission === 'granted' && await openFolderFromHandle(folderRecord.handle, folderRecord.activePath, { quiet: true })) {
+            return;
+          }
+          workspace.pendingFolder = folderRecord;
+        }
+        await loadBrowserWorkspace();
+        setFullSyntaxText(getActiveDoc().text);
       } finally {
         isRestoringDraft = false;
+        renderWorkspacePanel();
       }
     }
 
-    // --- Initialization ---
+    // --- Folder workspace ---
+
+    async function openFolder() {
+      if (!('showDirectoryPicker' in window)) {
+        window.alert('Opening a folder needs Chrome or Edge. In other browsers, load files with Load File; they are kept in this browser.');
+        return;
+      }
+      let handle;
+      try {
+        handle = await window.showDirectoryPicker({ id: 'infoarchdiagram', mode: 'readwrite' });
+      } catch (error) {
+        if (error && error.name !== 'AbortError') window.alert(`Could not open the folder: ${error.message}`);
+        return;
+      }
+      if (workspace.mode === 'browser') await persistDraftNow(); // keep the browser workspace for later
+      await openFolderFromHandle(handle, null);
+    }
+
+    async function reopenFolder() {
+      const record = workspace.pendingFolder;
+      if (!record) return;
+      const permission = await record.handle.requestPermission({ mode: 'readwrite' }).catch(() => 'denied');
+      if (permission !== 'granted') return;
+      if (workspace.mode === 'browser') await persistDraftNow();
+      await openFolderFromHandle(record.handle, record.activePath);
+    }
+
+    async function readFolderDocs(handle) {
+      const files = await WS.scanDirectory(handle);
+      return Promise.all(files.map(async ({ path, handle: fileHandle }) => {
+        const { text, lastModified } = await WS.readFileHandle(fileHandle);
+        return createDoc(path, text, { handle: fileHandle, lastModified });
+      }));
+    }
+
+    async function openFolderFromHandle(handle, preferredPath, { quiet = false } = {}) {
+      let docs;
+      try {
+        docs = await readFolderDocs(handle);
+      } catch (error) {
+        if (!quiet) window.alert(`Could not read the folder: ${error.message}`);
+        return false;
+      }
+
+      workspace.mode = 'folder';
+      workspace.dirHandle = handle;
+      workspace.folderName = handle.name;
+      workspace.pendingFolder = null;
+      workspace.docs = docs.length > 0 ? docs : [createDoc('diagram.txt')]; // saved on first Save
+      const preferred = workspace.docs.find(doc => doc.path === preferredPath);
+      const restoring = isRestoringDraft;
+      isRestoringDraft = false;
+      showDocument((preferred || workspace.docs[0]).path);
+      await persistDraftNow();
+      isRestoringDraft = restoring;
+      return true;
+    }
+
+    async function closeFolder() {
+      if (workspace.mode !== 'folder') return;
+      syncActiveDocFromEditor();
+      const dirty = workspace.docs.filter(isDocDirty);
+      if (dirty.length > 0 && !window.confirm(`Close the folder and discard unsaved changes in ${dirty.map(doc => doc.path).join(', ')}?`)) return;
+
+      await WS.kvDelete(FOLDER_STORAGE_KEY).catch(() => {});
+      await loadBrowserWorkspace();
+      showDocument(workspace.activePath);
+    }
+
+    async function saveActiveDocument() {
+      syncActiveDocFromEditor();
+      const doc = getActiveDoc();
+      if (!doc || workspace.mode !== 'folder') return;
+
+      try {
+        if (!doc.handle) doc.handle = await WS.getFileHandleAtPath(workspace.dirHandle, doc.path, true);
+        const onDisk = await doc.handle.getFile();
+        const changedSinceRead = doc.lastModified !== null && onDisk.lastModified !== doc.lastModified;
+        if (changedSinceRead && !window.confirm(`"${doc.path}" changed on disk since it was loaded. Overwrite it with your version?`)) return;
+
+        const textToSave = doc.text;
+        const { lastModified } = await WS.writeFileHandle(doc.handle, textToSave);
+        doc.savedText = textToSave;
+        doc.lastModified = lastModified;
+        doc.conflict = null;
+        flashParsingBadge(`Saved ${WS.basename(doc.path)}`);
+      } catch (error) {
+        window.alert(`Could not save "${doc.path}": ${error.message}`);
+      }
+      renderWorkspacePanel();
+    }
+
+    function flashParsingBadge(message) {
+      const badge = document.getElementById('parsing-badge');
+      if (!badge || currentErrorMessage) return;
+      badge.innerHTML = `<span class="material-symbols-outlined text-[12px] mr-1">check</span> ${escapeHtml(message)}`;
+      window.clearTimeout(flashParsingBadge.timer);
+      flashParsingBadge.timer = window.setTimeout(() => {
+        if (!currentErrorMessage) hideError();
+      }, 1500);
+    }
+
+    // Picks up edits made outside the app (e.g. by an agent): reloads files without
+    // unsaved changes, flags conflicts on the ones with, and adds or drops files.
+    async function refreshFolderFromDisk() {
+      if (workspace.mode !== 'folder' || workspace.refreshing || document.visibilityState !== 'visible') return;
+      if (hasPendingEditorInput || syntaxInput.value !== fullSyntaxText) return; // typing not synced yet; try on the next tick
+      workspace.refreshing = true;
+      try {
+        syncActiveDocFromEditor();
+        const files = await WS.scanDirectory(workspace.dirHandle);
+        const onDisk = new Map(files.map(file => [file.path, file.handle]));
+        let changed = false;
+        let activeReloaded = false;
+
+        for (const doc of workspace.docs) {
+          const fileHandle = onDisk.get(doc.path);
+          if (!fileHandle) {
+            if (doc.handle && !isDocDirty(doc)) {
+              doc.removed = true;
+              changed = true;
+            } else if (doc.handle && doc.conflict !== 'deleted') {
+              doc.conflict = 'deleted';
+              changed = true;
+            }
+            continue;
+          }
+          const { lastModified } = await fileHandle.getFile();
+          if (lastModified === doc.lastModified || lastModified === doc.diskLastModified) continue;
+
+          const { text } = await WS.readFileHandle(fileHandle);
+          doc.handle = fileHandle;
+          if (!isDocDirty(doc)) {
+            doc.text = doc.savedText = text;
+            doc.lastModified = lastModified;
+            doc.conflict = null;
+            if (doc.path === workspace.activePath) activeReloaded = true;
+          } else if (text !== doc.text) {
+            doc.conflict = 'changed';
+            doc.diskText = text;
+            doc.diskLastModified = lastModified;
+          } else {
+            doc.savedText = text;
+            doc.lastModified = lastModified;
+          }
+          changed = true;
+        }
+
+        for (const [path, fileHandle] of onDisk) {
+          if (workspace.docs.some(doc => doc.path === path)) continue;
+          const { text, lastModified } = await WS.readFileHandle(fileHandle);
+          workspace.docs.push(createDoc(path, text, { handle: fileHandle, lastModified }));
+          changed = true;
+        }
+
+        if (!changed) return;
+        workspace.docs = workspace.docs.filter(doc => !doc.removed);
+        workspace.docs.sort((left, right) => left.path.localeCompare(right.path));
+        if (workspace.docs.length === 0) workspace.docs.push(createDoc('diagram.txt'));
+        if (!getActiveDoc()) {
+          showDocument(workspace.docs[0].path);
+          return;
+        }
+        if (activeReloaded) setFullSyntaxText(getActiveDoc().text);
+        parseAndRender(); // a used file may have changed too
+      } catch (error) {
+        console.warn('Refreshing the folder failed.', error);
+      } finally {
+        workspace.refreshing = false;
+      }
+    }
+
+        // --- Initialization ---
     window.addEventListener('load', async () => {
       // Start completely blank/empty as requested
       setFullSyntaxText("");
@@ -704,6 +1154,23 @@ page: Cart {sets: order.draft}
         if (document.visibilityState === 'hidden') {
           window.clearTimeout(draftSaveTimer);
           persistDraftNow();
+        } else {
+          refreshFolderFromDisk();
+        }
+      });
+      window.addEventListener('focus', refreshFolderFromDisk);
+      window.setInterval(refreshFolderFromDisk, FOLDER_POLL_INTERVAL_MS);
+      window.addEventListener('keydown', (e) => {
+        if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          saveToFile();
+        }
+      });
+      window.addEventListener('beforeunload', (e) => {
+        syncActiveDocFromEditor();
+        if (workspace.docs.some(isDocDirty)) {
+          e.preventDefault();
+          e.returnValue = '';
         }
       });
       window.addEventListener('pagehide', () => {
@@ -736,6 +1203,8 @@ page: Cart {sets: order.draft}
 
       await restoreDraftFromServiceWorker();
       renderEditorText();
+      renderWorkspacePanel();
+      document.body.dataset.workspaceReady = 'true'; // restore finished (used by automated checks)
 
       // Run initial parse (will show empty/guide view)
       parseAndRender();
@@ -747,34 +1216,62 @@ page: Cart {sets: order.draft}
       if (fileInput) fileInput.click();
     }
 
-    // handleFileUpload function
-    function handleFileUpload(event) {
-      const file = event.target.files[0];
-      if (!file) return;
+    // Load File: adds the chosen files as documents (in folder mode, as new files in the folder).
+    async function handleFileUpload(event) {
+      const files = Array.from(event.target.files || []);
+      event.target.value = '';
+      if (files.length === 0) return;
 
-      const reader = new FileReader();
-      reader.onload = function(e) {
-        setFullSyntaxText(e.target.result);
-        // Clean up previous states
-        selectedNodePathId = null;
-        collapsedPaths.clear();
-        selectedPersona = 'all';
-        selectedTag = 'all';
-        parseAndRender();
-        resetZoom();
-        persistDraftNow();
-      };
-      reader.readAsText(file);
+      syncActiveDocFromEditor();
+      let lastDoc = null;
+      for (const file of files) {
+        const text = await file.text();
+        const active = getActiveDoc();
+        const replaceEmptyActive = workspace.mode === 'browser' && active && !active.text.trim() &&
+          workspace.docs.length === 1 && active.path === 'untitled.txt';
+        if (replaceEmptyActive) {
+          active.path = WS.normalizePath(file.name) || active.path;
+          active.text = active.savedText = text;
+          workspace.activePath = active.path;
+          lastDoc = active;
+          continue;
+        }
+        const existing = workspace.mode === 'browser' && workspace.docs.find(doc => doc.path === WS.normalizePath(file.name));
+        if (existing && window.confirm(`Replace "${existing.path}" with the file you loaded?`)) {
+          existing.text = existing.savedText = text;
+          lastDoc = existing;
+          continue;
+        }
+        const doc = addDocument(WS.normalizePath(file.name) || 'untitled.txt', text);
+        if (workspace.mode === 'folder') {
+          try {
+            doc.handle = await WS.getFileHandleAtPath(workspace.dirHandle, doc.path, true);
+            doc.lastModified = (await WS.writeFileHandle(doc.handle, text)).lastModified;
+          } catch (error) {
+            window.alert(`Could not add "${doc.path}" to the folder: ${error.message}`);
+          }
+        }
+        lastDoc = doc;
+      }
+      if (lastDoc) showDocument(lastDoc.path);
+      persistDraftNow();
     }
 
     // --- File Save System ---
+    // Folder mode writes the file back to disk; browser mode downloads a copy.
     function saveToFile() {
+      if (workspace.mode === 'folder') {
+        saveActiveDocument();
+        return;
+      }
+
       const text = fullSyntaxText;
-      let filename = "untitled-diagram.txt";
-      
-      // Extract title if available in the text
+      const activeDoc = getActiveDoc();
+      let filename = activeDoc && activeDoc.path !== 'untitled.txt' ? WS.basename(activeDoc.path) : 'untitled-diagram.txt';
+
+      // Untitled documents are named after their title
       const titleMatch = text.match(/^title:\s*(.+)$/m);
-      if (titleMatch && titleMatch[1].trim()) {
+      if ((!activeDoc || activeDoc.path === 'untitled.txt') && titleMatch && titleMatch[1].trim()) {
         const sanitizedTitle = titleMatch[1].trim()
           .toLowerCase()
           .replace(/[^a-z0-9\s_-]/g, '')
@@ -795,7 +1292,7 @@ page: Cart {sets: order.draft}
       URL.revokeObjectURL(url);
     }
 
-    // --- Tab key and Shift+Tab handler ---
+        // --- Tab key and Shift+Tab handler ---
     function setupTabKeyHandler() {
       syntaxInput.addEventListener('keydown', function(e) {
         if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -1458,6 +1955,9 @@ page: Cart {sets: order.draft}
       if (entry.replaces && entry.replaces.length > 0) {
         details.push(`<p class="text-[11px] text-slate-500 dark:text-slate-400">Replaces: <span class="line-through">${entry.replaces.map(escapeHtml).join(', ')}</span></p>`);
       }
+      if (entry.source) {
+        details.push(`<p class="text-[10px] text-slate-400 dark:text-slate-500 flex items-center gap-0.5"><span class="material-symbols-outlined text-[11px]">link</span>From ${escapeHtml(entry.source)}</p>`);
+      }
       if (!entry.deprecated || entry.description) {
         details.push(`<p class="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">${escapeHtml(entry.description || 'No description provided.')}</p>`);
       }
@@ -1547,6 +2047,7 @@ page: Cart {sets: order.draft}
     // --- Core Parser logic ---
     function parseAndRender() {
       const text = fullSyntaxText;
+      syncActiveDocFromEditor();
       if (!text.trim()) {
         emptyState.classList.remove('hidden');
         const personaCard = document.getElementById('persona-filter-card');
@@ -1566,6 +2067,8 @@ page: Cart {sets: order.draft}
         if (tagResultsList) tagResultsList.innerHTML = '';
         if (glossaryList) glossaryList.innerHTML = '';
         updateProblems([]);
+        workspace.sources = new Set();
+        renderWorkspacePanel();
         document.getElementById('tree-branches').innerHTML = '';
         document.getElementById('tree-nodes').innerHTML = '';
         document.getElementById('cross-connections').innerHTML = '';
@@ -1576,7 +2079,9 @@ page: Cart {sets: order.draft}
       }
       emptyState.classList.add('hidden');
 
-      const parsed = parseDocument(text);
+      const parsed = parseDocument(text, { path: workspace.activePath || '', resolveUse });
+      workspace.sources = new Set(parsed.sources);
+      renderWorkspacePanel();
 
       document.getElementById('header-diagram-title').innerText = parsed.title;
       updatePersonaDropdown(parsed.personas);
@@ -2506,9 +3011,13 @@ page: Cart {sets: order.draft}
     }
 
     let typingTimer;
+    // True while typed text in the textarea has not reached fullSyntaxText yet (debounce).
+    let hasPendingEditorInput = false;
     function handleInputChange() {
+      hasPendingEditorInput = true;
       clearTimeout(typingTimer);
       typingTimer = setTimeout(() => {
+        hasPendingEditorInput = false;
         fullSyntaxText = syntaxInput.value;
         renderEditorText();
         parseAndRender();
@@ -2982,6 +3491,15 @@ page: Cart {sets: order.draft}
       toggleInspector,
       toggleTopMenu,
       openTopMenu,
+      openFolder,
+      reopenFolder,
+      closeFolder,
+      newDocument,
+      switchToDocumentAt,
+      renameDocumentAt,
+      removeDocumentAt,
+      toggleWorkspaceList,
+      resolveConflict,
       focusDiagnostic,
       toggleTheme,
       toggleHelpModal,

@@ -1,6 +1,6 @@
 # Plan: glossary for agents + entity lifecycles
 
-Status: Phases 0–1 committed; Phase 2 done (uncommitted); Phase 3 next · Created 2026-12-16
+Status: Phases 0–2 committed; Phase 3 done (uncommitted); Phase 4 next · Created 2026-12-16
 
 ## Goals
 
@@ -108,6 +108,13 @@ flow: Negociação
   - When the window regains focus, the app reloads files whose last-modified time changed, to pick up agent edits.
 - **Safari/Firefox:** files are loaded into tabs kept in browser storage.
 - `use:` resolves by file name within the workspace.
+- As built:
+  - `use:` imports only declarations: personas, terms, deprecations, entities and `element:` definitions. Imports are transitive, and cycles and missing files are warned on the `use:` line.
+  - Paths are relative to the importing file. A bare file name also resolves when it is unique in the workspace.
+  - Folder mode polls the disk every 3 seconds and also checks when the window regains focus.
+  - Files you haven't edited reload silently. A file with unsaved edits gets a "Reload from disk / Keep my version" banner.
+  - Unsaved folder edits are not stored in the browser. The page warns before you leave.
+  - Browser workspace documents are stored through the service worker (localStorage on `file://`). The old single draft is migrated on first load.
 
 ### 4. Views
 

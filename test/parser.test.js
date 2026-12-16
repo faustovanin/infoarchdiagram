@@ -392,3 +392,99 @@ test('setting a deprecated state warns', () => {
   const { diagnostics } = parseDocument('entity: E\n  state: Velho {initial: true, deprecated: true}\npage: P {sets: e.velho}');
   assert.deepEqual(diagnostics.map(d => d.message), ['State "Velho" of "E" is deprecated.']);
 });
+
+// --- Phase 3: use: imports ---
+
+const workspaceResolver = files => (ref, fromPath) => {
+  const { resolveWorkspacePath } = require('../workspace.js');
+  const path = resolveWorkspacePath(fromPath, ref, Object.keys(files));
+  return path ? { path, text: files[path] } : null;
+};
+
+const SHARED = {
+  'glossary.txt': [
+    'title: Glossário',
+    'persona: Cliente {deprecated: [Tomador], code: customer}',
+    'term: Proposta {deprecated: true, replacedBy: Negociação}',
+    'term: Negociação',
+    'element: Aceitar {id: accept, sets: negociacao.aguardando}',
+    'entity: Negociação',
+    '  state: Em aberto {initial: true}',
+    '  state: Aguardando',
+    '  transition: em_aberto -> aguardando {creates: operacao.em_curso}',
+    'entity: Operação',
+    '  state: Em curso',
+    '  state: Paga',
+    '  transition: em_curso -> paga',
+    'page: Not imported'
+  ].join('\n')
+};
+
+test('use: imports personas, terms, deprecations, elements and entities but not nodes', () => {
+  const files = {
+    ...SHARED,
+    'flows/negociacao.txt': [
+      'title: Fluxo',
+      'use: ../glossary.txt',
+      'page: Revisão tomador {sets: negociacao.em_aberto, personas: [Cliente]}',
+      '  button: {id: accept}',
+      '    page: Pagamento {sets: operacao.paga}'
+    ].join('\n')
+  };
+  const result = parseDocument(files['flows/negociacao.txt'], { path: 'flows/negociacao.txt', resolveUse: workspaceResolver(files) });
+  assert.equal(result.title, 'Fluxo');
+  assert.deepEqual(result.nodes.map(n => n.label), ['Revisão tomador', 'Aceitar', 'Pagamento']);
+  assert.deepEqual(result.sources, ['glossary.txt']);
+  assert.deepEqual(result.diagnostics.map(d => [d.line, d.message]), [
+    [3, '"Tomador" is a deprecated term. Use "Cliente" instead.']
+  ]);
+  assert.deepEqual(result.nodes[2].stateChanges.map(c => [c.fromName, c.stateName, c.valid]), [['Em curso', 'Paga', true]]);
+  assert.deepEqual([...result.personas.values()].map(p => p.name), ['Cliente']);
+  const cliente = result.glossaryEntries.find(e => e.name === 'Cliente');
+  assert.equal(cliente.source, 'glossary.txt');
+  assert.equal(result.glossaryEntries.find(e => e.name === 'Tomador').source, 'glossary.txt');
+});
+
+test('local declarations add to imported ones and get their own warnings', () => {
+  const files = {
+    ...SHARED,
+    'flow.txt': 'use: glossary\nterm: Lote\nentity: Negociação\n  state: X {initial: true}\nterm: Cliente {deprecated: true}'
+  };
+  const result = parseDocument(files['flow.txt'], { path: 'flow.txt', resolveUse: workspaceResolver(files) });
+  assert.deepEqual(result.diagnostics.map(d => [d.line, d.message]), [
+    [3, 'Entity id "negociacao" is declared more than once.'],
+    [5, '"Cliente" is declared deprecated but is also an active term.']
+  ]);
+  assert.equal(result.glossaryEntries.find(e => e.name === 'Lote').source, undefined);
+});
+
+test('use: reports missing files, cycles and problems inside the used file', () => {
+  const files = {
+    'a.txt': 'use: b.txt\nuse: missing.txt\nuse:',
+    'b.txt': 'use: a.txt\nterm: X {deprecated: true, replacedBy: Nope}'
+  };
+  const result = parseDocument(files['a.txt'], { path: 'a.txt', resolveUse: workspaceResolver(files) });
+  assert.deepEqual(result.diagnostics.map(d => [d.line, d.message]), [
+    [1, '"b.txt" has 2 problems of its own. Open it to see them.'],
+    [2, 'Cannot find "missing.txt" in the workspace. Open its folder or load it as a document.'],
+    [3, '"use:" needs a file name, e.g. use: glossary.txt']
+  ]);
+});
+
+test('use: without a resolver warns instead of failing', () => {
+  const result = parseDocument('use: glossary.txt\npage: A');
+  assert.deepEqual(result.nodes.map(n => n.label), ['A']);
+  assert.equal(result.diagnostics.length, 1);
+});
+
+test('imports are transitive', () => {
+  const files = {
+    'base.txt': 'term: Base {deprecated: [Old]}',
+    'mid.txt': 'use: base.txt\nterm: Mid',
+    'top.txt': 'use: mid.txt\npage: Old screen'
+  };
+  const result = parseDocument(files['top.txt'], { path: 'top.txt', resolveUse: workspaceResolver(files) });
+  assert.deepEqual(result.sources, ['mid.txt', 'base.txt']);
+  assert.deepEqual(result.diagnostics.map(d => d.message), ['"Old" is a deprecated term. Use "Base" instead.']);
+  assert.equal(result.glossaryEntries.find(e => e.name === 'Base').source, 'base.txt');
+});
