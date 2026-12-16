@@ -1,6 +1,6 @@
 # Plan: glossary for agents + entity lifecycles
 
-Status: Phases 0–3 committed; Phase 4 done (uncommitted); Phase 5 next · Created 2026-12-16
+Status: Phases 0–4 committed; Phase 5 done (uncommitted). All phases built. · Created 2026-12-16
 
 ## Goals
 
@@ -140,3 +140,15 @@ flow: Negociação
 - **`SYNTAX.md`:** a reference for the whole syntax that an agent can follow to read and write the `.txt` files.
 
 Each phase ships as its own commit or PR.
+
+## Phase 5: as built
+
+- `export.js` (pure, with Node tests) builds the Markdown. It contains:
+  - rules for agents;
+  - tables of terms (including elements), personas, and deprecated terms with their replacements;
+  - for each entity, a states table (codes, ids, initial/terminal/deprecated, created-by, where each state is set) and a transitions table (event, personas, creates, where it is used);
+  - a Mermaid `stateDiagram-v2` block per entity.
+- The **Export .md** button is in the glossary card. In a folder, it writes `<document>.md` (path editable) and refuses `.txt`/`.ia` names. Otherwise it downloads the file.
+- The state machine view and the export share one usage collector.
+- `SYNTAX.md` is the language reference for agents. It ends with a `CLAUDE.md` snippet and a Node script that checks every `.txt` in a folder and exits 1 on problems. Its examples are tested to produce no warnings.
+

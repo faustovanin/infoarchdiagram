@@ -256,6 +256,9 @@
               <span class="material-symbols-outlined text-brand-500 text-sm mr-1.5">menu_book</span>
               Glossary
             </h3>
+            <button type="button" onclick="exportGlossaryMarkdown()" class="px-2 py-1 rounded-lg bg-indigo-50 dark:bg-slate-700 text-brand-600 dark:text-brand-300 hover:bg-indigo-100 dark:hover:bg-slate-600 font-semibold flex items-center gap-1" title="Export the glossary, deprecated terms and entity state machines as Markdown for coding agents">
+              <span class="material-symbols-outlined text-[14px]">download</span> Export .md
+            </button>
           </div>
           <p class="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">Terms, personas and elements in alphabetical order</p>
           <div id="glossary-list" class="mt-3 max-h-64 overflow-y-auto space-y-2 text-xs font-sans">
@@ -891,6 +894,7 @@ page: Revisar termo {sets: negociacao.aguardando_mesa}</pre>
             <p class="text-xs mb-2">When the document has entities (its own or from <code>use:</code>), the <span class="material-symbols-outlined text-teal-500 text-sm align-middle">conversion_path</span> button opens the entity filter.</p>
             <ul class="list-disc pl-5 text-xs space-y-1.5">
               <li><strong>Filter:</strong> pick an entity, or one of its states. Nodes that change it are highlighted, their parent path stays visible, and the rest is dimmed.</li>
+              <li><strong>Export for agents:</strong> <em>Export .md</em> in the glossary card writes a <code>glossary.md</code>. It has rules for agents, the terms, the deprecated → replacement table, personas, and for each entity its states, transitions, where they are used, and a Mermaid diagram. In a folder it is written next to the document; otherwise it is downloaded. Commit it and point your agents to it, along with <code>SYNTAX.md</code> from this project.</li>
               <li><strong>State machine:</strong> shows the entity's states and transitions as a diagram. Transitions that some flow uses are solid, and declared transitions no flow uses yet are dashed. The table under the diagram lists every place in the workspace that uses each transition or state; click one to open it. State changes that don't match a declared transition are listed too.</li>
             </ul>
           </div>
@@ -977,6 +981,7 @@ page: Revisar termo {sets: negociacao.aguardando_mesa}</pre>
   <script src="./parser.js"></script>
   <script src="./workspace.js"></script>
   <script src="./statemachine.js"></script>
+  <script src="./export.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

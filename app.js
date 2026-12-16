@@ -2336,10 +2336,16 @@ page: Cart {sets: order.draft}
 
     // --- State machine view ----------------------------------------------------
 
-    // Where each transition/state of an entity is used, across every workspace document.
-    function collectEntityUsage(entityId) {
+    // Where each entity's transitions and states are used, across every workspace document:
+    // Map entityId -> { transitions: Map "from->to" -> items, states: Map stateId -> items,
+    // undeclared: Map "from->to" -> items }. items: [{ path, nodeIndex, label, type, change }]
+    function collectWorkspaceUsage() {
       syncActiveDocFromEditor();
-      const usage = { transitions: new Map(), states: new Map(), undeclared: new Map() };
+      const usage = new Map();
+      const entityUsage = entityId => {
+        if (!usage.has(entityId)) usage.set(entityId, { transitions: new Map(), states: new Map(), undeclared: new Map() });
+        return usage.get(entityId);
+      };
       const add = (map, key, item) => {
         if (!map.has(key)) map.set(key, []);
         map.get(key).push(item);
@@ -2355,15 +2361,64 @@ page: Cart {sets: order.draft}
         }
         if (parsed.error) return; // no tree, so no reliable state changes
         parsed.nodes.forEach(node => {
-          (node.stateChanges || []).filter(change => change.entity === entityId).forEach(change => {
+          (node.stateChanges || []).forEach(change => {
+            const target = entityUsage(change.entity);
             const item = { path: doc.path, nodeIndex: node.index, label: node.label, type: node.type, change };
-            add(usage.states, change.state, item);
-            if (change.transition) add(usage.transitions, IAStateMachine.transitionKey(change.from, change.state), item);
-            if (!change.valid) add(usage.undeclared, IAStateMachine.transitionKey(change.from, change.state), item);
+            add(target.states, change.state, item);
+            if (change.transition) add(target.transitions, IAStateMachine.transitionKey(change.from, change.state), item);
+            if (!change.valid) add(target.undeclared, IAStateMachine.transitionKey(change.from, change.state), item);
           });
         });
       });
       return usage;
+    }
+
+    function collectEntityUsage(entityId) {
+      return collectWorkspaceUsage().get(entityId) || { transitions: new Map(), states: new Map(), undeclared: new Map() };
+    }
+
+    // --- Markdown export for agents ---------------------------------------------
+
+    async function exportGlossaryMarkdown() {
+      syncActiveDocFromEditor();
+      const doc = getActiveDoc();
+      const parsed = parseDocument(fullSyntaxText, { path: workspace.activePath || '', resolveUse });
+      if (parsed.glossaryEntries.length === 0 && parsed.entities.length === 0) {
+        window.alert('Nothing to export: this document has no terms, personas, elements or entities (its own or from use:).');
+        return;
+      }
+
+      const sourcePath = doc ? doc.path : 'diagram.txt';
+      const markdown = IAExport.buildGlossaryMarkdown({
+        title: parsed.title,
+        sourcePath,
+        generatedOn: new Date().toISOString().slice(0, 10),
+        glossaryEntries: parsed.glossaryEntries,
+        entities: parsed.entities,
+        usage: collectWorkspaceUsage()
+      });
+      const defaultPath = sourcePath.replace(/\.[^./]+$/, '') + '.md';
+
+      if (workspace.mode === 'folder') {
+        const target = window.prompt('Write the Markdown export to (path inside the folder)', defaultPath);
+        if (!target || !WS.normalizePath(target)) return;
+        const path = WS.normalizePath(target);
+        if (WS.isDocumentName(path)) {
+          window.alert('Choose a .md file name: .txt and .ia files are diagram documents.');
+          return;
+        }
+        try {
+          const handle = await WS.getFileHandleAtPath(workspace.dirHandle, path, true);
+          await WS.writeFileHandle(handle, markdown);
+          flashParsingBadge(`Exported ${WS.basename(path)}`);
+        } catch (error) {
+          window.alert(`Could not write "${path}": ${error.message}`);
+        }
+        return;
+      }
+
+      const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+      downloadBlob(blob, WS.basename(defaultPath));
     }
 
     function openStateMachine(entityId) {
@@ -3779,6 +3834,7 @@ page: Cart {sets: order.draft}
       selectStateMachineEntity,
       selectStateMachineTransition,
       openEntityUsage,
+      exportGlossaryMarkdown,
       focusDiagnostic,
       toggleTheme,
       toggleHelpModal,
