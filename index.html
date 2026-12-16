@@ -856,6 +856,7 @@ flow: Revisão tomador     # warning: use "Cliente"</pre>
               <li><strong>Entity:</strong> takes <code>id</code>, <code>code</code>, <code>aliases</code> and <code>description</code>.</li>
               <li><strong>State:</strong> takes <code>id</code>, <code>code</code>, <code>initial: true</code>, <code>terminal: true</code>, <code>deprecated</code> and <code>description</code>.</li>
               <li><strong>Transition:</strong> written as <code>from -&gt; to</code>. Takes <code>on</code> (the event), <code>personas</code> (who triggers it), <code>code</code> and <code>creates: entity.state</code> (starts a linked entity in that state).</li>
+              <li><strong>From any state:</strong> <code>* -&gt; cancelled</code> declares the transition from every state that is not terminal, optionally <code>except: [state, ...]</code>. A transition declared for a specific state wins. The state machine draws it once, as a "from any state" marker above the target.</li>
             </ul>
             <p class="text-xs mb-2">Any flow node can change an entity's state with <code class="text-indigo-500 font-semibold font-mono">sets: entity.state</code> (use a list to change several entities). The node gets a badge showing the change.</p>
             <pre class="bg-slate-950 text-slate-100 p-3 rounded-lg text-xs leading-5">
@@ -926,6 +927,7 @@ page: Revisar termo {sets: negociacao.aguardando_mesa}</pre>
           <div class="flex items-center gap-3 shrink-0 text-[11px] text-slate-500 dark:text-slate-400">
             <span class="hidden md:flex items-center gap-1"><span class="inline-block w-5 border-t-2 border-teal-600"></span> used in a flow</span>
             <span class="hidden md:flex items-center gap-1"><span class="inline-block w-5 border-t-2 border-dashed border-slate-400"></span> not used yet</span>
+            <span class="hidden md:flex items-center gap-1" title="A transition declared with * -> state: from every state that is not final, except the ones listed. Hover or click the marker for the list."><span class="px-1.5 rounded-full border border-violet-500 bg-violet-50 dark:bg-violet-950 text-violet-700 dark:text-violet-200 font-semibold">✱</span> from any state</span>
             <div class="flex items-center gap-1">
               <button id="btn-sm-copy" type="button" onclick="copyStateMachineImage()" class="px-2 py-1 rounded-lg bg-teal-50 dark:bg-teal-900/40 text-teal-700 dark:text-teal-200 hover:bg-teal-100 dark:hover:bg-teal-900/70 font-semibold flex items-center gap-1" title="Copy the diagram as a PNG image, to paste into docs, slides or chat">
                 <span class="material-symbols-outlined text-[14px]">content_copy</span><span data-label>Copy image</span>

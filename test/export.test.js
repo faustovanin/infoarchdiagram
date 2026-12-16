@@ -93,3 +93,23 @@ test('sections are omitted when empty and output ends with one newline', () => {
   assert.ok(minimal.endsWith('\n') && !minimal.endsWith('\n\n'));
   assert.ok(!markdown.includes('\n\n\n'));
 });
+
+test('wildcard transitions: one table row and a Mermaid note', () => {
+  const doc = parseDocument([
+    'entity: Deal',
+    '  state: Draft {initial: true}',
+    '  state: Sent',
+    '  state: Held',
+    '  state: Cancelled {terminal: true}',
+    '  transition: draft -> sent',
+    '  transition: sent -> held',
+    '  transition: * -> cancelled {on: cancel, personas: [Seller], except: [held]}'
+  ].join('\n'));
+  const md = buildGlossaryMarkdown({ title: 'T', glossaryEntries: [], entities: doc.entities, usage: new Map([['deal', {
+    transitions: new Map([['sent->cancelled', [{ path: 'f.txt', label: 'Cancel' }]]]), states: new Map()
+  }]]) });
+  assert.ok(md.includes('| Any state: Draft, Sent | Cancelled | cancel | Seller |  | f.txt › Cancel |'));
+  assert.ok(!md.includes('| Draft | Cancelled |'), 'expanded transitions are not listed one by one');
+  assert.ok(md.includes('  note left of cancelled : from any state except Held (cancel)'));
+  assert.ok(!md.includes('draft --> cancelled'));
+});

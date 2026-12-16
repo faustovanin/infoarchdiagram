@@ -54,9 +54,17 @@
     entity.states
       .filter(state => state.initial || createdStateIds.has(state.id))
       .forEach(state => lines.push(`  [*] --> ${mermaidId(state.id)}`));
-    entity.transitions.filter(t => t.from && t.to).forEach(transition => {
+    entity.transitions.filter(t => t.from && t.to && !t.wildcardTo).forEach(transition => {
       const label = mermaidText(transition.on);
       lines.push(`  ${mermaidId(transition.from)} --> ${mermaidId(transition.to)}${label ? ` : ${label}` : ''}`);
+    });
+    // "* -> state" would draw an arrow from every state: a note on the target says it instead.
+    (entity.wildcards || []).forEach(wildcard => {
+      const event = mermaidText(wildcard.on);
+      const except = wildcard.except.length > 0
+        ? ` except ${wildcard.except.map(id => mermaidText((entity.states.find(s => s.id === id) || { name: id }).name)).join(', ')}`
+        : '';
+      lines.push(`  note left of ${mermaidId(wildcard.to)} : from any state${except}${event ? ` (${event})` : ''}`);
     });
     entity.states
       .filter(state => state.terminal)
@@ -170,7 +178,20 @@
         ])));
         out.push('');
 
-        const transitionRows = entity.transitions.filter(t => t.from && t.to).map(transition => [
+        const createsText = creates => (creates || []).map(target => {
+          const targetEntity = entities.find(candidate => candidate.id === target.entity);
+          const targetState = targetEntity && targetEntity.states.find(state => state.id === target.state);
+          return `${targetEntity ? targetEntity.name : target.entity} → ${targetState ? targetState.name : target.state}`;
+        }).join(', ');
+        const wildcardRows = (entity.wildcards || []).map(wildcard => [
+          `Any state: ${wildcard.from.map(stateName).join(', ')}`,
+          stateName(wildcard.to),
+          wildcard.on || '',
+          (wildcard.personas || []).join(', '),
+          createsText(wildcard.creates),
+          usageList(wildcard.from.flatMap(fromId => entityUsage.transitions.get(`${fromId}->${wildcard.to}`) || []))
+        ]);
+        const transitionRows = entity.transitions.filter(t => t.from && t.to && !t.wildcardTo).map(transition => [
           stateName(transition.from),
           stateName(transition.to),
           transition.on || '',
@@ -181,7 +202,7 @@
             return `${targetEntity ? targetEntity.name : target.entity} → ${targetState ? targetState.name : target.state}`;
           }).join(', '),
           usageList(entityUsage.transitions.get(`${transition.from}->${transition.to}`))
-        ]);
+        ]).concat(wildcardRows);
         if (transitionRows.length > 0) {
           out.push(table(['From', 'To', 'Event', 'Triggered by', 'Creates', 'Used in'], transitionRows));
           out.push('');

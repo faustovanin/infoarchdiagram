@@ -40,7 +40,8 @@
   // With no entry state, states without incoming transitions start; unreached states
   // go in a last column.
   function computeRanks(entity, createdStateIds) {
-    const transitions = entity.transitions.filter(t => t.from && t.to);
+    // Transitions from "any state" (* -> x) would pull every target next to the start.
+    const transitions = entity.transitions.filter(t => t.from && t.to && !t.wildcardTo);
     let entries = entity.states.filter(s => s.initial || createdStateIds.has(s.id)).map(s => s.id);
     if (entries.length === 0) {
       entries = entity.states.filter(s => !transitions.some(t => t.to === s.id)).map(s => s.id);
@@ -63,6 +64,49 @@
       if (!rank.has(state.id)) rank.set(state.id, maxRank + 1);
     });
     return rank;
+  }
+
+  function labelWidth(text) {
+    return Math.ceil(String(text || '').length * 5.6) + 12;
+  }
+
+  function labelBox(x, y, text) {
+    const width = labelWidth(text);
+    return { x: x - width / 2, y: y - 9, w: width, h: 18 };
+  }
+
+  function overlapArea(a, b, pad = 0) {
+    const w = Math.min(a.x + a.w, b.x + b.w + pad) - Math.max(a.x, b.x - pad);
+    const h = Math.min(a.y + a.h, b.y + b.h + pad) - Math.max(a.y, b.y - pad);
+    return w > 0 && h > 0 ? w * h : 0;
+  }
+
+  // Moves each edge label along its curve (and then a little up or down) to the first
+  // spot that covers no state and no label placed before it; failing that, the spot
+  // with the least overlap.
+  const LABEL_STEPS = [0.5, 0.4, 0.6, 0.3, 0.7, 0.22, 0.78];
+  const LABEL_NUDGES = [0, -14, 14, -26, 26];
+  function placeLabels(transitions, wildcards, states) {
+    const obstacles = states.map(state => ({ x: state.x, y: state.y, w: state.w, h: state.h, pad: 4 }));
+    wildcards.forEach(wildcard => obstacles.push({ ...labelBox(wildcard.labelX, wildcard.labelY, wildcard.label), pad: 3 }));
+    transitions.forEach(transition => {
+      if (!transition.label || !transition.curve) return;
+      const [p0, c1, c2, p3] = transition.curve;
+      let best = null;
+      for (const nudge of LABEL_NUDGES) {
+        for (const t of LABEL_STEPS) {
+          const point = bezierPoint(p0, c1, c2, p3, t);
+          const box = labelBox(point.x, point.y + nudge, transition.label);
+          const cost = obstacles.reduce((sum, obstacle) => sum + overlapArea(box, obstacle, obstacle.pad), 0);
+          if (!best || cost < best.cost) best = { cost, x: point.x, y: point.y + nudge };
+          if (cost === 0) break;
+        }
+        if (best.cost === 0) break;
+      }
+      transition.labelX = best.x;
+      transition.labelY = best.y;
+      obstacles.push({ ...labelBox(best.x, best.y, transition.label), pad: 3 });
+    });
   }
 
   function bezierPoint(p0, c1, c2, p3, t) {
@@ -90,8 +134,11 @@
       (columns[column] = columns[column] || []).push(state);
     });
 
+    const tabWidth = new Map((entity.wildcards || []).map(wildcard => [wildcard.to,
+      labelWidth(truncate(`✱ from any state${wildcard.on ? ` · ${wildcard.on}` : ''}`, MAX_LABEL_CHARS + 14)) + 16]));
     const columnWidths = columns.map(column => Math.max(MIN_NODE_WIDTH,
-      ...(column || []).map(state => Math.ceil(Math.max(state.name.length, (state.code || '').length * 0.85) * CHAR_WIDTH) + 30)));
+      ...(column || []).map(state => Math.max(tabWidth.get(state.id) || 0,
+        Math.ceil(Math.max(state.name.length, (state.code || '').length * 0.85) * CHAR_WIDTH) + 30))));
     const columnHeights = columns.map(column => (column || []).length * NODE_HEIGHT + Math.max(0, (column || []).length - 1) * ROW_GAP);
     const tallest = Math.max(NODE_HEIGHT, ...columnHeights);
 
@@ -119,7 +166,34 @@
     let maxBottom = MARGIN + tallest;
     let minTop = MARGIN;
     const transitions = [];
+
+    // One marker per "* -> state": a tab on the target's top border, so it reads as part
+    // of that state ("reachable from any state") and not as an edge from a neighbour.
+    const wildcards = [];
+    (entity.wildcards || []).forEach((wildcard, wildcardIndex) => {
+      const to = positioned.get(wildcard.to);
+      if (!to) return;
+      const label = truncate(`✱ from any state${wildcard.on ? ` · ${wildcard.on}` : ''}`, MAX_LABEL_CHARS + 14);
+      const cx = to.x + to.w / 2;
+      const pillY = to.y - (to.createdBy.length > 0 ? 14 : 2);
+      minTop = Math.min(minTop, pillY - 12);
+      wildcards.push({
+        index: wildcardIndex,
+        to: to.id,
+        label,
+        on: wildcard.on || '',
+        personas: wildcard.personas || [],
+        from: wildcard.from,
+        except: wildcard.except || [],
+        labelX: cx,
+        labelY: pillY,
+        path: '',
+        used: wildcard.from.some(fromId => usedTransitions.has(transitionKey(fromId, to.id)))
+      });
+    });
+
     entity.transitions.forEach((transition, index) => {
+      if (transition.wildcardTo) return;
       const from = positioned.get(transition.from);
       const to = positioned.get(transition.to);
       if (!from || !to) return;
@@ -190,6 +264,7 @@
         from: from.id,
         to: to.id,
         path: `M ${p0.x.toFixed(1)} ${p0.y.toFixed(1)} C ${c1.x.toFixed(1)} ${c1.y.toFixed(1)}, ${c2.x.toFixed(1)} ${c2.y.toFixed(1)}, ${p3.x.toFixed(1)} ${p3.y.toFixed(1)}`,
+        curve: [p0, c1, c2, p3],
         labelX: mid.x,
         labelY: mid.y,
         label: truncate(transition.on || '', MAX_LABEL_CHARS),
@@ -200,15 +275,23 @@
       });
     });
 
-    // Arcs routed over the top can go above the margin: shift everything down.
-    const shift = Math.max(0, MARGIN - 20 - minTop);
     const states = [...positioned.values()];
+    placeLabels(transitions, wildcards, states);
+    transitions.forEach(transition => {
+      minTop = Math.min(minTop, transition.labelY - 12);
+      maxBottom = Math.max(maxBottom, transition.labelY + 12);
+      delete transition.curve;
+    });
+
+    // Arcs and labels above the margin: shift everything down.
+    const shift = Math.max(0, MARGIN - 20 - minTop);
     if (shift > 0) {
+      const shiftPath = path => path.replace(/(-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?)/g,
+        (match, px, py) => `${px} ${(Number(py) + shift).toFixed(1)}`);
       states.forEach(state => { state.y += shift; });
-      transitions.forEach(transition => {
-        transition.labelY += shift;
-        transition.path = transition.path.replace(/(-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?)/g,
-          (match, px, py) => `${px} ${(Number(py) + shift).toFixed(1)}`);
+      [...transitions, ...wildcards].forEach(item => {
+        item.labelY += shift;
+        if (item.path) item.path = shiftPath(item.path);
       });
     }
 
@@ -216,7 +299,8 @@
       width: Math.ceil(x - COLUMN_GAP + MARGIN + 60),
       height: Math.ceil(maxBottom + MARGIN + shift),
       states,
-      transitions
+      transitions,
+      wildcards
     };
   }
 
@@ -247,8 +331,27 @@
       </g>`;
     }).join('');
 
+    const wildcards = (layout.wildcards || []).map(w => {
+      const width = labelWidth(w.label);
+      const tooltip = [
+        `From any state${w.except.length ? ` except ${w.except.join(', ')}` : ''}: ${w.from.join(', ')}`,
+        w.personas.length ? `By: ${w.personas.join(', ')}` : '',
+        w.used ? 'Used in a flow' : 'Not used in any flow yet'
+      ].filter(Boolean).join('\n');
+      const isSelected = selected === `w${w.index}`;
+      const stroke = isSelected ? 'stroke-brand-500 dark:stroke-brand-300' : 'stroke-violet-500 dark:stroke-violet-400';
+      const click = options.onWildcardClick ? ` onclick="${options.onWildcardClick}(${w.index})"` : '';
+      return `<g class="sm-wildcard${click ? ' cursor-pointer' : ''}" data-wildcard="${w.index}"${click}>
+        <title>${escapeXml(tooltip)}</title>
+        <rect x="${(w.labelX - width / 2).toFixed(1)}" y="${(w.labelY - 9).toFixed(1)}" width="${width}" height="18" rx="9"
+              class="fill-violet-50 dark:fill-violet-950 ${stroke}" stroke-width="1.2"/>
+        <text x="${w.labelX.toFixed(1)}" y="${(w.labelY + 3.5).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="600"
+              class="fill-violet-700 dark:fill-violet-200">${escapeXml(w.label)}</text>
+      </g>`;
+    }).join('');
+
     const labels = layout.transitions.filter(t => t.label).map(t => {
-      const width = Math.ceil(t.label.length * 5.6) + 12;
+      const width = labelWidth(t.label);
       const isSelected = selected === t.index;
       return `<g class="cursor-pointer" data-transition-label="${t.index}"${transitionClick(t.index)}>
         <rect x="${(t.labelX - width / 2).toFixed(1)}" y="${(t.labelY - 9).toFixed(1)}" width="${width}" height="18" rx="9"
@@ -294,7 +397,7 @@
         ${marker('selected', 'fill-brand-500 dark:fill-brand-300')}
         ${marker('initial', 'fill-slate-700 dark:fill-slate-200')}
       </defs>
-      ${edges}${states}${labels}
+      ${edges}${states}${wildcards}${labels}
     </svg>`;
   }
 

@@ -488,3 +488,62 @@ test('imports are transitive', () => {
   assert.deepEqual(result.diagnostics.map(d => d.message), ['"Old" is a deprecated term. Use "Base" instead.']);
   assert.equal(result.glossaryEntries.find(e => e.name === 'Base').source, 'base.txt');
 });
+
+test('wildcard transitions expand from every non-terminal state except listed ones', () => {
+  const result = parseDocument([
+    'entity: Deal',
+    '  state: Draft {initial: true}',
+    '  state: Sent',
+    '  state: Accepted',
+    '  state: Pending cancel',
+    '  state: Cancelled',
+    '  state: Done {terminal: true}',
+    '  transition: draft -> sent',
+    '  transition: sent -> accepted',
+    '  transition: accepted -> pending_cancel',
+    '  transition: accepted -> done',
+    '  transition: * -> cancelled {on: cancel, personas: [Seller], except: [pending_cancel]}',
+    '  transition: accepted -> cancelled {on: "manager cancels"}',
+    'page: Deal {sets: deal.draft}',
+    '  page: Cancel {sets: deal.cancelled}'
+  ].join('\n'));
+  const deal = result.entities[0];
+  assert.deepEqual(result.diagnostics.map(d => d.message), []);
+  assert.equal(deal.wildcards.length, 1);
+  assert.deepEqual(deal.wildcards[0].from, ['draft', 'sent'], 'explicit accepted->cancelled wins; target, terminal and except skipped');
+  assert.deepEqual(deal.wildcards[0].except, ['pending_cancel']);
+  const expanded = deal.transitions.filter(t => t.wildcardTo === 'cancelled');
+  assert.deepEqual(expanded.map(t => `${t.from}->${t.to}:${t.on}`), ['draft->cancelled:cancel', 'sent->cancelled:cancel']);
+  assert.equal(deal.transitions.find(t => t.from === 'accepted' && t.to === 'cancelled').on, 'manager cancels');
+  const change = result.nodes.find(n => n.label === 'Cancel').stateChanges[0];
+  assert.equal(change.valid, true);
+  assert.equal(change.transition.wildcardTo, 'cancelled');
+});
+
+test('wildcard transition problems are reported', () => {
+  const result = parseDocument([
+    'entity: E',
+    '  state: A {initial: true}',
+    '  state: B {terminal: true}',
+    '  transition: * -> b {except: [nope]}',
+    '  transition: * -> b',
+    '  transition: * -> missing',
+    '  transition: a -> b {except: [a]}',
+    '  transition: * -> a'
+  ].join('\n'));
+  const messages = result.diagnostics.map(d => d.message);
+  assert.ok(messages.includes('except: entity "E" has no state "nope".'));
+  assert.ok(messages.includes('Transition from any state to "B" is declared more than once.'));
+  assert.ok(messages.includes('Entity "E" has no state "missing".'));
+  assert.ok(messages.includes('except: only applies to transitions from any state (* -> state).'));
+  assert.ok(messages.includes('Transition from any state to "A" has no state to start from.'));
+});
+
+test('wildcards survive use: imports', () => {
+  const glossary = 'entity: E\n  state: A {initial: true}\n  state: B\n  state: X {terminal: true}\n  transition: a -> b\n  transition: * -> x {on: abort}';
+  const result = parseDocument('use: g.txt\npage: P {sets: e.b}\n  page: Q {sets: e.x}', {
+    path: 'f.txt', resolveUse: () => ({ path: 'g.txt', text: glossary })
+  });
+  assert.deepEqual(result.diagnostics.map(d => d.message), []);
+  assert.deepEqual(result.entities[0].wildcards[0].from, ['a', 'b']);
+});

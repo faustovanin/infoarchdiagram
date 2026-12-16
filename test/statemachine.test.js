@@ -108,3 +108,69 @@ test('backward edges avoid states in their columns', () => {
   layout.states.forEach(s => assert.ok(s.y >= 0 && s.y + s.h <= layout.height));
   layout.transitions.forEach(t => assert.ok(t.labelY > 0 && t.labelY < layout.height, `${t.from}->${t.to} label inside`));
 });
+
+test('wildcard transitions are drawn once, above the target, and do not rank states', () => {
+  const entity = entityFrom([
+    'entity: Deal',
+    '  state: Draft {initial: true}',
+    '  state: Sent',
+    '  state: Accepted',
+    '  state: Cancelled {terminal: true}',
+    '  transition: draft -> sent',
+    '  transition: sent -> accepted',
+    '  transition: * -> cancelled {on: cancel}'
+  ].join('\n'));
+  const layout = sm.layoutStateMachine(entity, { usedTransitions: new Set(['sent->cancelled']) });
+  assert.equal(layout.transitions.length, 2, 'no edge per expanded transition');
+  assert.equal(layout.wildcards.length, 1);
+  const cancelled = layout.states.find(s => s.id === 'cancelled');
+  const accepted = layout.states.find(s => s.id === 'accepted');
+  assert.ok(cancelled.rank > accepted.rank, 'only reached by the wildcard: placed after the flow');
+  const marker = layout.wildcards[0];
+  assert.ok(Math.abs(marker.labelY - cancelled.y) < 4, 'tab sits on the top border');
+  assert.ok(Math.abs(marker.labelX - (cancelled.x + cancelled.w / 2)) < 1);
+  assert.ok(cancelled.w >= Math.ceil(marker.label.length * 5.6) + 12, 'state is wide enough for its tab');
+  assert.equal(marker.used, true);
+  assert.ok(marker.labelY - 9 >= 0, 'marker inside the drawing');
+  const svg = sm.renderStateMachineSvg(layout, { onWildcardClick: 'pick', selectedTransition: 'w0' });
+  assert.match(svg, /data-wildcard="0" onclick="pick\(0\)"/);
+  assert.match(svg, /from any state · cancel/);
+  assert.match(svg, /sm-arrow-selected/);
+});
+
+test('edge labels do not cover states or each other', () => {
+  const entity = entityFrom([
+    'entity: Op',
+    '  state: Draft {initial: true}',
+    '  state: Ready',
+    '  state: Running',
+    '  state: Review',
+    '  state: Closing',
+    '  state: Done {terminal: true}',
+    '  state: Archived {terminal: true}',
+    '  transition: draft -> ready {on: "data complete"}',
+    '  transition: ready -> draft {on: "data incomplete"}',
+    '  transition: draft -> running {on: "finish formalization"}',
+    '  transition: ready -> running {on: "finish formalization"}',
+    '  transition: running -> review {on: "settlement sent"}',
+    '  transition: closing -> review {on: "settlement sent"}',
+    '  transition: review -> running {on: "change requested or partial payment"}',
+    '  transition: review -> closing {on: "transfers reconciled"}',
+    '  transition: review -> done {on: "manual write-off"}',
+    '  transition: closing -> done {on: "close"}',
+    '  transition: draft -> archived {on: "delete"}',
+    '  transition: ready -> archived {on: "delete"}'
+  ].join('\n'));
+  const layout = sm.layoutStateMachine(entity);
+  const box = t => { const w = Math.ceil(t.label.length * 5.6) + 12; return { x: t.labelX - w / 2, y: t.labelY - 9, w, h: 18 }; };
+  const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+  const labels = layout.transitions.filter(t => t.label).map(t => ({ t, b: box(t) }));
+  labels.forEach(({ t, b }) => {
+    layout.states.forEach(s => assert.ok(!overlaps(b, s), `"${t.label}" covers state ${s.id}`));
+  });
+  for (let i = 0; i < labels.length; i++) {
+    for (let j = i + 1; j < labels.length; j++) {
+      assert.ok(!overlaps(labels[i].b, labels[j].b), `"${labels[i].t.label}" overlaps "${labels[j].t.label}"`);
+    }
+  }
+});

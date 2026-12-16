@@ -105,6 +105,9 @@ entity: Shipment
   - `personas`: who triggers it.
   - `code`.
   - `creates: entity.state`: the transition starts another entity in that state.
+- **From any state:** `transition: * -> cancelled {on: "cancel", except: [shipped]}` is shorthand for one transition from every state that is not terminal, not the target and not listed in `except:`.
+  - A transition declared explicitly for the same pair takes precedence, so you can give one state a different event or personas.
+  - Use it for exits that are allowed almost everywhere, such as cancelling or archiving. The state machine view and the Mermaid diagram show it once instead of drawing an arrow from every state.
 - **The block** ends at the first line that is not indented under `entity:`. Only `state:` and `transition:` lines belong inside it.
 
 ### Changing state in a flow

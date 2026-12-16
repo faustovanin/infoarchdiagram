@@ -2448,6 +2448,10 @@ page: Cart {sets: order.draft}
       if (row) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     }
 
+    function selectStateMachineWildcard(index) {
+      selectStateMachineTransition(`w${index}`);
+    }
+
     function openEntityUsage(path, nodeIndex) {
       closeStateMachine();
       if (path !== workspace.activePath) switchToDocument(path);
@@ -2634,6 +2638,7 @@ page: Cart {sets: order.draft}
       stateMachineImageSource = { entity, layout };
       diagram.innerHTML = `<div class="p-2 min-w-max">${IAStateMachine.renderStateMachineSvg(layout, {
         onTransitionClick: 'selectStateMachineTransition',
+        onWildcardClick: 'selectStateMachineWildcard',
         selectedTransition: selectedStateMachineTransition
       })}</div>`;
 
@@ -2646,8 +2651,30 @@ page: Cart {sets: order.draft}
           ${entity.description ? `<span class="text-slate-500 dark:text-slate-400">${escapeHtml(entity.description)}</span>` : ''}
         </div>`;
 
+      const createsText = creates => (creates || []).map(target => {
+        const targetEntity = currentEntities.find(candidate => candidate.id === target.entity);
+        const targetState = targetEntity && targetEntity.states.find(state => state.id === target.state);
+        return `${escapeHtml(targetEntity ? targetEntity.name : target.entity)} → ${escapeHtml(targetState ? targetState.name : target.state)}`;
+      }).join(', ');
+      // "* -> state" declarations: one row each, with the states they start from.
+      const wildcardRows = (entity.wildcards || []).map((wildcard, index) => {
+        const selectionKey = `w${index}`;
+        const isSelected = selectedStateMachineTransition === selectionKey;
+        const items = wildcard.from.flatMap(fromId => usage.transitions.get(IAStateMachine.transitionKey(fromId, wildcard.to)) || []);
+        const except = wildcard.except.length > 0 ? ` (except ${wildcard.except.map(stateName).join(', ')})` : '';
+        return `
+          <tr data-transition-row="${selectionKey}" onclick="selectStateMachineTransition('${selectionKey}')" class="cursor-pointer align-top border-t border-slate-100 dark:border-slate-700 ${isSelected ? 'bg-indigo-50 dark:bg-slate-700/60' : 'hover:bg-slate-50 dark:hover:bg-slate-700/30'}">
+            <td class="py-1.5 pr-3"><span class="font-semibold whitespace-nowrap"><em>Any state</em> → ${escapeHtml(stateName(wildcard.to))}</span>
+              <div class="text-[10px] text-slate-500 dark:text-slate-400">from ${escapeHtml(wildcard.from.map(stateName).join(', '))}${escapeHtml(except)}</div></td>
+            <td class="py-1.5 pr-3">${escapeHtml(wildcard.on || '')}</td>
+            <td class="py-1.5 pr-3">${escapeHtml((wildcard.personas || []).join(', '))}</td>
+            <td class="py-1.5 pr-3">${createsText(wildcard.creates)}</td>
+            <td class="py-1.5" onclick="event.stopPropagation()">${renderUsageLinks(items.length ? items : undefined)}</td>
+          </tr>`;
+      }).join('');
+
       const transitionRows = entity.transitions.map((transition, index) => {
-        if (!transition.from || !transition.to) return '';
+        if (!transition.from || !transition.to || transition.wildcardTo) return '';
         const key = IAStateMachine.transitionKey(transition.from, transition.to);
         const isSelected = selectedStateMachineTransition === index;
         const creates = (transition.creates || []).map(target => {
@@ -2663,7 +2690,7 @@ page: Cart {sets: order.draft}
             <td class="py-1.5 pr-3">${creates}</td>
             <td class="py-1.5" onclick="event.stopPropagation()">${renderUsageLinks(usage.transitions.get(key))}</td>
           </tr>`;
-      }).join('');
+      }).join('') + wildcardRows;
 
       const stateRows = entity.states.map(state => {
         const markers = [state.initial ? 'initial' : '', state.terminal ? 'terminal' : '', state.deprecated ? 'deprecated' : '',
@@ -3979,6 +4006,7 @@ page: Cart {sets: order.draft}
       selectStateMachineEntity,
       selectStateMachineTransition,
       openEntityUsage,
+      selectStateMachineWildcard,
       copyStateMachineImage,
       downloadStateMachineImage,
       exportGlossaryMarkdown,

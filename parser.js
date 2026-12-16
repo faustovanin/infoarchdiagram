@@ -48,6 +48,7 @@
       hasSetsSet: false,
       on: '', // transition event
       creates: [], // transition side effect: [entity.state, ...]
+      except: [], // wildcard transition (* -> state): states it does not start from
       initial: false,
       terminal: false,
       customIdSet: false,
@@ -200,6 +201,8 @@
         attributes.on = cleanAttributeValue(val);
       } else if (key === 'creates') {
         attributes.creates = parseFlagValues(val);
+      } else if (key === 'except') {
+        attributes.except = parseFlagValues(val);
       } else if (key === 'initial') {
         attributes.initial = cleanAttributeValue(val).toLowerCase() === 'true';
       } else if (key === 'terminal') {
@@ -467,7 +470,8 @@
       aliases: attributes.aliases,
       line,
       states: [],
-      transitions: []
+      transitions: [],
+      wildcards: [] // "* -> state" declarations, expanded into transitions by validateEntities
     };
   }
 
@@ -488,6 +492,9 @@
   function createTransition(label, attributes, line) {
     const parts = cleanAttributeValue(label).split(/\s*(?:->|→)\s*/);
     return {
+      // "* -> state": from every state that is not terminal, not the target and not in except:.
+      wildcard: parts.length === 2 && parts[0] === '*',
+      exceptRefs: attributes.except || [],
       fromRef: parts.length === 2 ? parts[0] : '',
       toRef: parts.length === 2 ? parts[1] : '',
       malformed: parts.length !== 2 || !parts[0] || !parts[1],
@@ -529,7 +536,10 @@
       }
 
       const seenTransitions = new Set();
+      const wildcardDeclarations = entity.transitions.filter(transition => transition.wildcard && !transition.malformed);
+      entity.transitions = entity.transitions.filter(transition => !wildcardDeclarations.includes(transition));
       entity.transitions.forEach(transition => {
+        if (transition.exceptRefs.length > 0) warn(transition.line, 'except: only applies to transitions from any state (* -> state).');
         if (transition.malformed) {
           warn(transition.line, `Transition "${transition.label}" must look like from_state -> to_state.`);
           return;
@@ -546,10 +556,63 @@
         seenTransitions.add(key);
         if (from.terminal) warn(transition.line, `"${from.name}" is a terminal state but has an outgoing transition.`);
       });
+
+      // Expand each "* -> state" into one transition per source state. A transition declared
+      // explicitly for the same pair wins (it carries its own event and personas).
+      entity.wildcards = [];
+      const seenWildcardTargets = new Set();
+      wildcardDeclarations.forEach(declaration => {
+        const to = findState(entity, declaration.toRef);
+        if (!to) {
+          warn(declaration.line, `Entity "${entity.name}" has no state "${declaration.toRef}".`);
+          return;
+        }
+        if (seenWildcardTargets.has(to.id)) warn(declaration.line, `Transition from any state to "${to.name}" is declared more than once.`);
+        seenWildcardTargets.add(to.id);
+        const except = new Set();
+        declaration.exceptRefs.forEach(ref => {
+          const state = findState(entity, ref);
+          if (state) except.add(state.id);
+          else warn(declaration.line, `except: entity "${entity.name}" has no state "${ref}".`);
+        });
+        const from = entity.states
+          .filter(state => !state.terminal && state.id !== to.id && !except.has(state.id))
+          .filter(state => !seenTransitions.has(`${state.id}->${to.id}`))
+          .map(state => state.id);
+        if (from.length === 0) warn(declaration.line, `Transition from any state to "${to.name}" has no state to start from.`);
+        const wildcard = {
+          to: to.id,
+          from,
+          except: [...except],
+          on: declaration.on,
+          personas: declaration.personas,
+          code: declaration.code,
+          createsRefs: declaration.createsRefs,
+          creates: [],
+          line: declaration.line,
+          label: declaration.label
+        };
+        entity.wildcards.push(wildcard);
+        from.forEach(fromId => {
+          seenTransitions.add(`${fromId}->${to.id}`);
+          entity.transitions.push({
+            ...declaration,
+            fromRef: fromId,
+            toRef: to.id,
+            from: fromId,
+            to: to.id,
+            creates: wildcard.creates, // shared: resolved once below
+            wildcardTo: to.id
+          });
+        });
+      });
     });
 
     // creates: needs every entity declared first.
-    entities.filter(entity => !entity.source).forEach(entity => entity.transitions.forEach(transition => {
+    entities.filter(entity => !entity.source).forEach(entity => [
+      ...entity.transitions.filter(transition => !transition.wildcardTo),
+      ...(entity.wildcards || [])
+    ].forEach(transition => {
       transition.createsRefs.forEach(ref => {
         const resolved = resolveStateRef(entities, ref);
         if (resolved.error) warn(transition.line, `creates: ${resolved.error}`);
@@ -667,6 +730,13 @@
         ...transition,
         personas: [...transition.personas],
         creates: transition.creates.map(target => ({ ...target }))
+      })),
+      wildcards: (entity.wildcards || []).map(wildcard => ({
+        ...wildcard,
+        from: [...wildcard.from],
+        except: [...wildcard.except],
+        personas: [...wildcard.personas],
+        creates: wildcard.creates.map(target => ({ ...target }))
       })),
       source: entity.source || source
     };
