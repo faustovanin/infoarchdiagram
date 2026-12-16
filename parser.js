@@ -39,6 +39,11 @@
       href: '',
       condition: '',
       action: '',
+      code: '',
+      aliases: [],
+      deprecated: [], // names this declaration replaces (deprecated: [A, B])
+      isDeprecated: false, // the declaration itself is deprecated (deprecated: true)
+      replacedBy: '',
       customIdSet: false,
       hasStatusSet: false,
       hasFlagsSet: false
@@ -169,6 +174,19 @@
         }
       } else if (key === 'personas' || key === 'persona') {
         attributes.personas = parsePersonaValues(val, personasMap);
+      } else if (key === 'code') {
+        attributes.code = cleanAttributeValue(val);
+      } else if (key === 'aliases' || key === 'alias') {
+        attributes.aliases = parseFlagValues(val);
+      } else if (key === 'deprecated') {
+        const lowered = cleanAttributeValue(val).toLowerCase();
+        if (lowered === 'true') {
+          attributes.isDeprecated = true;
+        } else if (lowered !== 'false') {
+          attributes.deprecated = parseFlagValues(val);
+        }
+      } else if (key === 'replacedby' || key === 'replaced_by') {
+        attributes.replacedBy = cleanAttributeValue(val);
       }
     });
 
@@ -185,28 +203,193 @@
     });
   }
 
-  function buildGlossaryEntries(declaredElements, declaredPersonas) {
-    const glossaryEntries = [];
+  // --- Glossary model -------------------------------------------------------
 
-    Object.values(declaredElements)
-      .filter(item => item && item.type === 'element' && item.label)
-      .forEach(item => {
-        glossaryEntries.push({
-          category: 'Element',
-          name: item.label,
-          description: item.description || item.comment || ''
-        });
+  // Case- and accent-insensitive form used for matching terms in text.
+  function foldText(value) {
+    return String(value || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+  }
+
+  function escapeRegExp(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  // Whole-word matcher for a (possibly multi-word) phrase over folded text.
+  function buildPhraseMatcher(phrase) {
+    const folded = foldText(phrase).trim();
+    if (!folded) return null;
+    const body = folded.split(/\s+/).map(escapeRegExp).join('\\s+');
+    return new RegExp(`(?<![\\p{L}\\p{N}_])${body}(?![\\p{L}\\p{N}_])`, 'gu');
+  }
+
+  function findSpans(foldedText, matcher) {
+    const spans = [];
+    matcher.lastIndex = 0;
+    let match;
+    while ((match = matcher.exec(foldedText)) !== null) {
+      spans.push([match.index, match.index + match[0].length]);
+      if (match[0].length === 0) matcher.lastIndex += 1;
+    }
+    return spans;
+  }
+
+  /**
+   * Glossary declarations come from `term:`, `persona:` and `element:` lines.
+   * Each can carry code, aliases, deprecated: [old names] (replaced by this one),
+   * deprecated: true (this name itself is deprecated) and replacedBy.
+   */
+  function createGlossary() {
+    return { entries: [], deprecations: [], diagnostics: [] };
+  }
+
+  function addGlossaryDeclaration(glossary, { category, name, attributes, line }) {
+    if (!name) return;
+    const description = attributes.description || attributes.comment || '';
+
+    if (attributes.isDeprecated) {
+      glossary.deprecations.push({
+        category,
+        name,
+        replacement: attributes.replacedBy || '',
+        description,
+        line
       });
+    } else {
+      const existing = glossary.entries.find(entry =>
+        entry.category === category && foldText(entry.name).trim() === foldText(name).trim());
+      if (existing) {
+        if (!existing.description) existing.description = description;
+        if (!existing.code) existing.code = attributes.code || '';
+        existing.aliases = [...new Set([...existing.aliases, ...(attributes.aliases || [])])];
+        existing.replaces = [...new Set([...existing.replaces, ...(attributes.deprecated || [])])];
+      } else glossary.entries.push({
+        category,
+        name,
+        description,
+        code: attributes.code || '',
+        aliases: attributes.aliases || [],
+        replaces: attributes.deprecated || [],
+        line
+      });
+    }
 
-    Array.from(declaredPersonas.values()).forEach(persona => {
-      glossaryEntries.push({
-        category: 'Persona',
-        name: persona.name,
-        description: persona.description || ''
+    (attributes.deprecated || []).forEach(oldName => {
+      glossary.deprecations.push({ category, name: oldName, replacement: name, description: '', line });
+    });
+  }
+
+  function makeDiagnostic(lineIndex, lineOffsets, message, extra = {}) {
+    const offsets = lineOffsets[lineIndex] || { start: 0, end: 0 };
+    return {
+      severity: 'warning',
+      line: lineIndex + 1,
+      lineStart: offsets.start,
+      lineEnd: offsets.end,
+      message,
+      ...extra
+    };
+  }
+
+  function validateGlossary(glossary, lineOffsets) {
+    const canonical = new Map(); // folded name/alias -> entry
+    glossary.entries.forEach(entry => {
+      [entry.name, ...entry.aliases].forEach(name => {
+        const key = foldText(name).trim();
+        if (key && !canonical.has(key)) canonical.set(key, entry);
       });
     });
 
-    return glossaryEntries.sort((left, right) => left.name.localeCompare(right.name));
+    const seenDeprecated = new Set();
+    glossary.deprecations.forEach(dep => {
+      const key = foldText(dep.name).trim();
+      if (canonical.has(key)) {
+        const active = canonical.get(key);
+        const conflict = foldText(active.name).trim() === key ? 'an active term' : `an alias of "${active.name}"`;
+        glossary.diagnostics.push(makeDiagnostic(dep.line - 1, lineOffsets,
+          `"${dep.name}" is declared deprecated but is also ${conflict}.`));
+      }
+      if (seenDeprecated.has(key)) {
+        glossary.diagnostics.push(makeDiagnostic(dep.line - 1, lineOffsets,
+          `"${dep.name}" is declared deprecated more than once.`));
+      }
+      seenDeprecated.add(key);
+      if (dep.replacement && !canonical.has(foldText(dep.replacement).trim())) {
+        glossary.diagnostics.push(makeDiagnostic(dep.line - 1, lineOffsets,
+          `"${dep.name}" is replaced by "${dep.replacement}", which is not a declared term, persona or element.`));
+      }
+    });
+  }
+
+  // Warns once per node and deprecated name found in the node's text. A deprecated
+  // word inside an active term (e.g. "Conta" in "Conta escrow") is not reported.
+  function findDeprecatedUsages(nodes, glossary, lineOffsets) {
+    if (glossary.deprecations.length === 0) return [];
+
+    const protectedMatchers = [];
+    glossary.entries.forEach(entry => {
+      [entry.name, ...entry.aliases].forEach(name => {
+        const matcher = buildPhraseMatcher(name);
+        if (matcher) protectedMatchers.push(matcher);
+      });
+    });
+    const deprecatedMatchers = glossary.deprecations
+      .map(dep => ({ dep, matcher: buildPhraseMatcher(dep.name) }))
+      .filter(item => item.matcher);
+
+    const diagnostics = [];
+    nodes.forEach(node => {
+      const texts = [node.label, node.comment, node.condition, node.action, ...node.personas, ...node.flags]
+        .filter(Boolean)
+        .map(foldText);
+      const reported = new Set();
+
+      texts.forEach(text => {
+        const protectedSpans = protectedMatchers.flatMap(matcher => findSpans(text, matcher));
+        deprecatedMatchers.forEach(({ dep, matcher }) => {
+          if (reported.has(dep)) return;
+          const hit = findSpans(text, matcher).some(([start, end]) =>
+            !protectedSpans.some(([pStart, pEnd]) => pStart <= start && end <= pEnd && (pEnd - pStart) > (end - start))
+          );
+          if (!hit) return;
+          reported.add(dep);
+          const advice = dep.replacement ? ` Use "${dep.replacement}" instead.` : '';
+          diagnostics.push(makeDiagnostic(node.index, lineOffsets,
+            `"${dep.name}" is a deprecated term.${advice}`, { nodeIndex: node.index, term: dep.name }));
+        });
+      });
+    });
+    return diagnostics;
+  }
+
+  // Flat, sorted list for the glossary panel. Deprecated names appear as their own rows.
+  function buildGlossaryEntries(glossary, declaredPersonas, explicitPersonaKeys) {
+    const entries = glossary.entries.map(entry => ({ ...entry, deprecated: false, replacement: '' }));
+    const deprecatedKeys = new Set(glossary.deprecations.map(dep => foldText(dep.name).trim()));
+    const listedPersonaKeys = new Set(entries.filter(e => e.category === 'Persona').map(e => normalizePersonaValue(e.name)));
+
+    // Personas only referenced in personas: [...] lists still get a glossary row,
+    // except deprecated names (those already have their own deprecated row).
+    declaredPersonas.forEach((persona, key) => {
+      if (listedPersonaKeys.has(key) || explicitPersonaKeys.has(key)) return;
+      if (deprecatedKeys.has(foldText(persona.name).trim())) return;
+      entries.push({
+        category: 'Persona', name: persona.name, description: persona.description || '',
+        code: '', aliases: [], replaces: [], line: null, deprecated: false, replacement: ''
+      });
+    });
+
+    glossary.deprecations.forEach(dep => {
+      entries.push({
+        category: dep.category, name: dep.name, description: dep.description,
+        code: '', aliases: [], replaces: [], line: dep.line, deprecated: true, replacement: dep.replacement
+      });
+    });
+
+    return entries.sort((left, right) => left.name.localeCompare(right.name));
+  }
+
+  function isTermLine(cleanLine) {
+    return /^term\s*:/i.test(cleanLine);
   }
 
   function isSkippableLine(lineStr) {
@@ -240,7 +423,11 @@
    *   title            diagram title ('Untitled Diagram' when absent)
    *   personas         Map<normalizedKey, { name, description }>
    *   elements         { [customId]: declaration } directory used to resolve references
-   *   glossaryEntries  [{ category, name, description }] sorted by name
+   *   glossary         { entries, deprecations } declared via term:/persona:/element:
+   *   glossaryEntries  [{ category, name, description, code, aliases, replaces,
+   *                       deprecated, replacement, line }] sorted by name
+   *   diagnostics      [{ severity, line, lineStart, lineEnd, message, nodeIndex? }]
+   *                    warnings, e.g. deprecated terms used in nodes
    *   nodes            flat list of nodes in source order
    *   rootNodes        top-level nodes; each node has children/parent/pathId
    *   error            null, or { line, message } for the last malformed line.
@@ -262,9 +449,11 @@
     let title = 'Untitled Diagram';
     const declaredPersonas = new Map();
     const declaredElements = {};
+    const glossary = createGlossary();
+    const explicitPersonaKeys = new Set();
 
-    // FIRST PASS: metadata (title:, persona:) and the directory of declared elements.
-    lines.forEach((rawLine) => {
+    // FIRST PASS: metadata (title:, persona:, term:) and the directory of declared elements.
+    lines.forEach((rawLine, index) => {
       const lineStr = rawLine.replace(/\r/g, '');
       if (isSkippableLine(lineStr)) return;
 
@@ -287,8 +476,21 @@
 
         if (personaLabel) {
           const personaAttributes = parseAttributes(personaRawAttr, declaredPersonas);
-          registerPersonaValue(personaLabel, declaredPersonas, personaAttributes.description || personaAttributes.comment);
+          const name = registerPersonaValue(personaLabel, declaredPersonas, personaAttributes.description || personaAttributes.comment);
+          explicitPersonaKeys.add(normalizePersonaValue(personaLabel));
+          addGlossaryDeclaration(glossary, { category: 'Persona', name, attributes: personaAttributes, line: index + 1 });
         }
+        return;
+      }
+
+      if (isTermLine(cleanLine)) {
+        const { label, rawAttr } = splitDeclaration(cleanLine);
+        addGlossaryDeclaration(glossary, {
+          category: 'Term',
+          name: cleanAttributeValue(label),
+          attributes: parseAttributes(rawAttr, declaredPersonas),
+          line: index + 1
+        });
         return;
       }
 
@@ -315,11 +517,19 @@
             condition: attributes.condition,
             action: attributes.action,
             hasStatusSet: attributes.hasStatusSet,
-            hasFlagsSet: attributes.hasFlagsSet
+            hasFlagsSet: attributes.hasFlagsSet,
+            glossaryAttributes: attributes,
+            line: index + 1
           };
         }
       }
     });
+
+    Object.values(declaredElements)
+      .filter(item => item.type === 'element' && item.label)
+      .forEach(item => addGlossaryDeclaration(glossary, {
+        category: 'Element', name: item.label, attributes: item.glossaryAttributes, line: item.line
+      }));
 
     // SECOND PASS: visual nodes, resolving references to declared elements.
     lines.forEach((rawLine, index) => {
@@ -327,7 +537,7 @@
       if (isSkippableLine(lineStr)) return;
 
       const cleanLine = lineStr.trim();
-      if (cleanLine.toLowerCase().startsWith('title:') || cleanLine.toLowerCase().startsWith('persona:')) {
+      if (cleanLine.toLowerCase().startsWith('title:') || cleanLine.toLowerCase().startsWith('persona:') || isTermLine(cleanLine)) {
         return;
       }
 
@@ -400,11 +610,19 @@
       });
     });
 
+    validateGlossary(glossary, lineOffsets);
+    const diagnostics = [
+      ...glossary.diagnostics,
+      ...findDeprecatedUsages(nodes, glossary, lineOffsets)
+    ].sort((left, right) => left.line - right.line);
+
     const result = {
       title,
       personas: declaredPersonas,
       elements: declaredElements,
-      glossaryEntries: buildGlossaryEntries(declaredElements, declaredPersonas),
+      glossary: { entries: glossary.entries, deprecations: glossary.deprecations },
+      glossaryEntries: buildGlossaryEntries(glossary, declaredPersonas, explicitPersonaKeys),
+      diagnostics,
       nodes,
       rootNodes: [],
       error
@@ -446,6 +664,6 @@
     cleanAttributeValue,
     normalizePersonaValue,
     normalizeTagValue,
-    buildGlossaryEntries
+    foldText
   };
 });

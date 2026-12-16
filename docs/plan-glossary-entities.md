@@ -1,6 +1,6 @@
 # Plan: glossary for agents + entity lifecycles
 
-Status: Phase 0 done (uncommitted), Phase 1 next · Created 2026-12-16
+Status: Phase 0 committed; Phase 1 done (uncommitted); Phase 2 next · Created 2026-12-16
 
 ## Goals
 

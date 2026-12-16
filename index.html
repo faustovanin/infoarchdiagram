@@ -184,6 +184,11 @@
             <span class="material-symbols-outlined text-base">menu_book</span>
           </button>
 
+          <button onclick="toggleTopMenu('problems')" id="btn-toggle-problems-menu" class="hidden relative p-2 rounded-lg border border-amber-200 dark:border-amber-700/60 bg-white dark:bg-slate-700 hover:bg-amber-50 dark:hover:bg-slate-600 text-amber-600 dark:text-amber-300 transition-colors" title="Problems">
+            <span class="material-symbols-outlined text-base">warning</span>
+            <span id="problems-count" class="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-white text-[9px] font-bold leading-4 text-center"></span>
+          </button>
+
           <!-- Inspector Toggle Sidebar Button -->
           <button onclick="toggleInspector()" id="btn-toggle-inspector" class="p-2 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-700 hover:bg-slate-50 dark:hover:bg-slate-600 text-slate-600 dark:text-slate-300 transition-colors" title="Toggle Right Filter & Inspector Panel">
             <span class="material-symbols-outlined text-base">filter_list</span>
@@ -249,8 +254,21 @@
               Glossary
             </h3>
           </div>
-          <p class="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">Elements and personas in alphabetical order</p>
+          <p class="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">Terms, personas and elements in alphabetical order</p>
           <div id="glossary-list" class="mt-3 max-h-64 overflow-y-auto space-y-2 text-xs font-sans">
+            <!-- Dynamically populated -->
+          </div>
+        </div>
+
+        <div id="problems-card" class="hidden w-80 max-w-[calc(100vw-3rem)] bg-white dark:bg-slate-800 shadow-lg border border-slate-200 dark:border-slate-700 rounded-xl p-3.5 text-xs transition-all duration-300 pointer-events-auto">
+          <div class="flex items-center justify-between mb-2">
+            <h3 class="font-bold text-slate-800 dark:text-white flex items-center">
+              <span class="material-symbols-outlined text-amber-500 text-sm mr-1.5">warning</span>
+              Problems
+            </h3>
+          </div>
+          <p class="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">Click a problem to jump to its line</p>
+          <div id="problems-list" class="mt-3 max-h-72 overflow-y-auto space-y-1.5 text-xs font-sans">
             <!-- Dynamically populated -->
           </div>
         </div>
@@ -741,6 +759,27 @@ selector: Search results
   page: Articles {condition: "matches query"}
   page: People {condition: "matches query"}</pre>
             </div>
+          </div>
+
+          <div>
+            <h4 class="font-bold text-slate-900 dark:text-white mb-2 flex items-center font-sans">
+              <span class="bg-brand-100 text-brand-700 dark:bg-brand-950 dark:text-brand-300 w-5 h-5 rounded-full inline-flex items-center justify-center text-xs mr-2 font-bold">6</span>
+              Glossary Terms, Aliases & Deprecated Terms
+            </h4>
+            <p class="text-xs mb-2">Declare business vocabulary with <code class="text-indigo-500 font-semibold font-mono">term:</code>. Terms appear in the glossary but are not drawn. <code class="text-indigo-500 font-semibold font-mono">term:</code>, <code class="text-indigo-500 font-semibold font-mono">persona:</code> and <code class="text-indigo-500 font-semibold font-mono">element:</code> all accept these attributes:</p>
+            <ul class="list-disc pl-5 text-xs space-y-1.5 mb-3">
+              <li><strong><code>code</code></strong>: the identifier used in code (enum, class or table name).</li>
+              <li><strong><code>aliases: [..]</code></strong>: other accepted names for the same thing.</li>
+              <li><strong><code>deprecated: [..]</code></strong>: old names that this term replaces.</li>
+              <li><strong><code>deprecated: true</code></strong>, optionally with <strong><code>replacedBy</code></strong>: marks the term itself as deprecated.</li>
+            </ul>
+            <pre class="bg-slate-950 text-slate-100 p-3 rounded-lg text-xs leading-5">
+persona: Cliente {description: "Takes the credit", deprecated: [Tomador]}
+term: Negociação {code: Negotiation, aliases: [Deal]}
+term: Proposta {deprecated: true, replacedBy: Negociação}
+
+flow: Revisão tomador     # warning: use "Cliente"</pre>
+            <p class="text-xs mt-2">Any node whose label, comment, condition, action, personas or flags use a deprecated name gets a warning, with case and accents ignored. Warnings appear in the <span class="material-symbols-outlined text-amber-500 text-sm align-middle">warning</span> Problems panel, in the editor gutter and on the node.</p>
           </div>
         </div>
 

@@ -128,6 +128,10 @@ page: Search
     let hasPersonaMenu = false;
     let hasTagMenu = false;
     let hasGlossaryMenu = false;
+    let hasProblemsMenu = false;
+    let currentDiagnostics = []; // Parser warnings for the current document
+    let diagnosticsByNodeIndex = new Map(); // source line index -> warnings, for node markers
+    let warningsByLineIndex = new Map(); // source line index -> warning messages, for the gutter
     let serviceWorkerReadyPromise = null;
     let draftSaveTimer = null;
     let isRestoringDraft = false;
@@ -195,7 +199,7 @@ page: Search
 
     function isEditorMetadataLine(line) {
       const trimmed = line.trim().toLowerCase();
-      return trimmed.startsWith('title:') || trimmed.startsWith('persona:');
+      return trimmed.startsWith('title:') || trimmed.startsWith('persona:') || /^term\s*:/.test(trimmed);
     }
 
     function isEditorHierarchyLine(line) {
@@ -466,6 +470,13 @@ page: Search
             <div style="height:${lineHeight}px" class="pr-2 flex items-center justify-end gap-1 whitespace-nowrap">
               <button type="button" onclick="openErrorPopover(event)" title="${escapeHtml(currentErrorMessage || '')}" class="material-symbols-outlined text-[14px] text-rose-500 hover:text-rose-400 cursor-pointer leading-none animate-pulse">error</button>
               <span class="w-6 text-right block text-rose-400 font-bold">${index + 1}</span>
+            </div>
+          `);
+        } else if (warningsByLineIndex.has(index)) {
+          gutterRows.push(`
+            <div style="height:${lineHeight}px" class="pr-2 flex items-center justify-end gap-1 whitespace-nowrap">
+              <button type="button" onclick="openTopMenu('problems')" title="${escapeHtml(warningsByLineIndex.get(index).join('\n'))}" class="material-symbols-outlined text-[14px] text-amber-400 hover:text-amber-300 cursor-pointer leading-none">warning</button>
+              <span class="w-6 text-right block text-amber-300 font-bold">${index + 1}</span>
             </div>
           `);
         } else {
@@ -1183,7 +1194,8 @@ page: Search
       const menuConfig = [
         { key: 'persona', available: hasPersonaMenu, buttonId: 'btn-toggle-persona-menu', cardId: 'persona-filter-card' },
         { key: 'tag', available: hasTagMenu, buttonId: 'btn-toggle-tag-menu', cardId: 'tag-filter-card' },
-        { key: 'glossary', available: hasGlossaryMenu, buttonId: 'btn-toggle-glossary-menu', cardId: 'glossary-card' }
+        { key: 'glossary', available: hasGlossaryMenu, buttonId: 'btn-toggle-glossary-menu', cardId: 'glossary-card' },
+        { key: 'problems', available: hasProblemsMenu, buttonId: 'btn-toggle-problems-menu', cardId: 'problems-card' }
       ];
 
       let hasOpenPanel = false;
@@ -1224,13 +1236,18 @@ page: Search
       const menuAvailability = {
         persona: hasPersonaMenu,
         tag: hasTagMenu,
-        glossary: hasGlossaryMenu
+        glossary: hasGlossaryMenu,
+        problems: hasProblemsMenu
       };
 
       if (!menuAvailability[menuKey]) return;
 
       activeTopMenu = activeTopMenu === menuKey ? null : menuKey;
       refreshTopMenuPanels();
+    }
+
+    function openTopMenu(menuKey) {
+      if (activeTopMenu !== menuKey) toggleTopMenu(menuKey);
     }
 
     // --- Populate and Render Right Inspector Menu ---
@@ -1356,6 +1373,95 @@ page: Search
       }
     }
 
+    function renderGlossaryEntry(entry) {
+      const pill = (text, classes) => `<span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${classes}">${escapeHtml(text)}</span>`;
+      const nameClass = entry.deprecated
+        ? 'font-semibold text-slate-400 dark:text-slate-500 line-through'
+        : 'font-semibold text-slate-800 dark:text-slate-100';
+      const badges = [pill(entry.category, 'bg-indigo-50 dark:bg-slate-800 text-brand-600 dark:text-brand-400')];
+      if (entry.deprecated) badges.unshift(pill('Deprecated', 'bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'));
+
+      const details = [];
+      if (entry.deprecated) {
+        details.push(entry.replacement
+          ? `<p class="text-[11px] text-amber-700 dark:text-amber-300">Use <strong>${escapeHtml(entry.replacement)}</strong> instead</p>`
+          : `<p class="text-[11px] text-amber-700 dark:text-amber-300">Do not use. No replacement.</p>`);
+      }
+      if (entry.code) {
+        details.push(`<p class="text-[11px] text-slate-500 dark:text-slate-400">Code: <code class="font-mono text-indigo-600 dark:text-indigo-300">${escapeHtml(entry.code)}</code></p>`);
+      }
+      if (entry.aliases && entry.aliases.length > 0) {
+        details.push(`<p class="text-[11px] text-slate-500 dark:text-slate-400">Also: ${entry.aliases.map(escapeHtml).join(', ')}</p>`);
+      }
+      if (entry.replaces && entry.replaces.length > 0) {
+        details.push(`<p class="text-[11px] text-slate-500 dark:text-slate-400">Replaces: <span class="line-through">${entry.replaces.map(escapeHtml).join(', ')}</span></p>`);
+      }
+      if (!entry.deprecated || entry.description) {
+        details.push(`<p class="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">${escapeHtml(entry.description || 'No description provided.')}</p>`);
+      }
+
+      return `
+        <div class="rounded-xl border border-slate-100 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/40 p-3">
+          <div class="flex items-start justify-between gap-2">
+            <span class="${nameClass}">${escapeHtml(entry.name)}</span>
+            <span class="flex gap-1">${badges.join('')}</span>
+          </div>
+          <div class="mt-2 space-y-1">${details.join('')}</div>
+        </div>
+      `;
+    }
+
+    function updateProblems(diagnostics) {
+      currentDiagnostics = diagnostics || [];
+
+      diagnosticsByNodeIndex = new Map();
+      const nextWarningsByLine = new Map();
+      currentDiagnostics.forEach(diagnostic => {
+        if (diagnostic.nodeIndex !== undefined) {
+          if (!diagnosticsByNodeIndex.has(diagnostic.nodeIndex)) diagnosticsByNodeIndex.set(diagnostic.nodeIndex, []);
+          diagnosticsByNodeIndex.get(diagnostic.nodeIndex).push(diagnostic);
+        }
+        const lineIndex = diagnostic.line - 1;
+        if (!nextWarningsByLine.has(lineIndex)) nextWarningsByLine.set(lineIndex, []);
+        nextWarningsByLine.get(lineIndex).push(diagnostic.message);
+      });
+
+      // Re-render the gutter only when the warnings actually changed.
+      const signature = map => JSON.stringify(Array.from(map.entries()));
+      const gutterChanged = signature(nextWarningsByLine) !== signature(warningsByLineIndex);
+      warningsByLineIndex = nextWarningsByLine;
+      if (gutterChanged) renderEditorText();
+
+      const list = document.getElementById('problems-list');
+      const count = document.getElementById('problems-count');
+      hasProblemsMenu = currentDiagnostics.length > 0;
+      if (count) count.textContent = currentDiagnostics.length > 99 ? '99+' : String(currentDiagnostics.length);
+      if (list) {
+        list.innerHTML = currentDiagnostics.map((diagnostic, index) => `
+          <button type="button" onclick="focusDiagnostic(${index})" class="w-full text-left flex items-start gap-2 rounded-lg px-2 py-1.5 hover:bg-amber-50 dark:hover:bg-slate-700/60 transition-colors">
+            <span class="material-symbols-outlined text-[14px] text-amber-500 shrink-0 mt-px">warning</span>
+            <span class="grow text-slate-700 dark:text-slate-200">${escapeHtml(diagnostic.message)}</span>
+            <span class="shrink-0 font-mono text-[10px] text-slate-400">L${diagnostic.line}</span>
+          </button>
+        `).join('');
+      }
+      refreshTopMenuPanels();
+    }
+
+    function focusDiagnostic(index) {
+      const diagnostic = currentDiagnostics[index];
+      if (!diagnostic) return;
+
+      const node = diagnostic.nodeIndex !== undefined
+        ? activeNodes.find(candidate => candidate.index === diagnostic.nodeIndex)
+        : null;
+      if (node && node.pathId !== undefined) {
+        focusNodeByPath(node.pathId);
+      } else {
+        highlightAndScrollToLine(diagnostic.lineStart, diagnostic.lineEnd);
+      }
+    }
+
     function updateGlossaryCard(glossaryEntries) {
       const card = document.getElementById('glossary-card');
       const list = document.getElementById('glossary-list');
@@ -1372,15 +1478,7 @@ page: Search
 
       hasGlossaryMenu = true;
       card.classList.remove('hidden');
-      list.innerHTML = glossaryEntries.map(entry => `
-        <div class="rounded-xl border border-slate-100 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/40 p-3">
-          <div class="flex items-start justify-between gap-2">
-            <span class="font-semibold text-slate-800 dark:text-slate-100">${escapeHtml(entry.name)}</span>
-            <span class="shrink-0 rounded-full bg-indigo-50 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-brand-600 dark:text-brand-400">${escapeHtml(entry.category)}</span>
-          </div>
-          <p class="mt-2 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">${escapeHtml(entry.description || 'No description provided.')}</p>
-        </div>
-      `).join('');
+      list.innerHTML = glossaryEntries.map(renderGlossaryEntry).join('');
       refreshTopMenuPanels();
     }
 
@@ -1405,6 +1503,7 @@ page: Search
         if (tagResultsSummary) tagResultsSummary.textContent = 'Select a tag to list matching cards';
         if (tagResultsList) tagResultsList.innerHTML = '';
         if (glossaryList) glossaryList.innerHTML = '';
+        updateProblems([]);
         document.getElementById('tree-branches').innerHTML = '';
         document.getElementById('tree-nodes').innerHTML = '';
         document.getElementById('cross-connections').innerHTML = '';
@@ -1420,6 +1519,7 @@ page: Search
       document.getElementById('header-diagram-title').innerText = parsed.title;
       updatePersonaDropdown(parsed.personas);
       updateGlossaryCard(parsed.glossaryEntries);
+      updateProblems(parsed.diagnostics);
 
       if (parsed.error) {
         showError(parsed.error.message);
@@ -1972,9 +2072,18 @@ page: Search
 
       // Display Helper Info Icon with hover tooltip when comments exist
       let commentHtml = '';
+      const nodeDiagnostics = diagnosticsByNodeIndex.get(node.index);
+      if (nodeDiagnostics) {
+        commentHtml += `
+          <span class="material-symbols-outlined text-[14px] text-amber-500 shrink-0 cursor-help select-none"
+                title="${escapeHtml(nodeDiagnostics.map(diagnostic => diagnostic.message).join('\n'))}">
+            warning
+          </span>
+        `;
+      }
       if (node.comment) {
         const escapedComment = escapeHtml(node.comment);
-        commentHtml = `
+        commentHtml += `
           <span class="material-symbols-outlined text-[14px] text-slate-400 dark:text-slate-500 hover:text-indigo-500 dark:hover:text-indigo-400 shrink-0 cursor-help select-none transition-colors" 
                 title="${escapedComment}">
             info
@@ -2808,6 +2917,8 @@ page: Search
       toggleConnections,
       toggleInspector,
       toggleTopMenu,
+      openTopMenu,
+      focusDiagnostic,
       toggleTheme,
       toggleHelpModal,
       toggleDonateModal,
