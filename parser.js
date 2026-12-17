@@ -443,7 +443,17 @@
     if (!entity || !key) return null;
     return entity.states.find(state => state.id === cleanAttributeValue(ref) || state.id === key) ||
       entity.states.find(state => slugify(state.name) === key) ||
+      entity.states.find(state => (state.replaces || []).some(oldName => slugify(oldName) === key)) ||
       null;
+  }
+
+  // A warning when ref reaches a state only through one of its old names (deprecated: [..]).
+  function oldStateNameWarning(entity, ref) {
+    const state = findState(entity, ref);
+    const key = slugify(ref);
+    if (!state || state.id === cleanAttributeValue(ref) || state.id === key || slugify(state.name) === key) return '';
+    const oldName = state.replaces.find(name => slugify(name) === key);
+    return `"${oldName}" is an old name for state "${state.name}" of "${entity.name}". Use ${entity.id}.${state.id}.`;
   }
 
   // "negociacao.em_aberto" -> { entity, state } or { error }
@@ -457,7 +467,7 @@
     if (!entity) return { error: `Unknown entity "${raw.slice(0, dot)}" in "${raw}".` };
     const state = findState(entity, raw.slice(dot + 1));
     if (!state) return { error: `Entity "${entity.name}" has no state "${raw.slice(dot + 1)}".` };
-    return { entity, state };
+    return { entity, state, oldNameWarning: oldStateNameWarning(entity, raw.slice(dot + 1)) };
   }
 
   function createEntity(label, attributes, line) {
@@ -485,6 +495,7 @@
       initial: attributes.initial,
       terminal: attributes.terminal,
       deprecated: attributes.isDeprecated,
+      replaces: attributes.deprecated || [], // old names (deprecated: [..]): still resolved, with a warning
       line
     };
   }
@@ -549,6 +560,10 @@
         if (!from) warn(transition.line, `Entity "${entity.name}" has no state "${transition.fromRef}".`);
         if (!to) warn(transition.line, `Entity "${entity.name}" has no state "${transition.toRef}".`);
         if (!from || !to) return;
+        [transition.fromRef, transition.toRef].forEach(ref => {
+          const message = oldStateNameWarning(entity, ref);
+          if (message) warn(transition.line, message);
+        });
         transition.from = from.id;
         transition.to = to.id;
         const key = `${from.id}->${to.id}`;
@@ -567,6 +582,10 @@
           warn(declaration.line, `Entity "${entity.name}" has no state "${declaration.toRef}".`);
           return;
         }
+        [declaration.toRef, ...declaration.exceptRefs].forEach(ref => {
+          const message = oldStateNameWarning(entity, ref);
+          if (message) warn(declaration.line, message);
+        });
         if (seenWildcardTargets.has(to.id)) warn(declaration.line, `Transition from any state to "${to.name}" is declared more than once.`);
         seenWildcardTargets.add(to.id);
         const except = new Set();
@@ -616,7 +635,8 @@
       transition.createsRefs.forEach(ref => {
         const resolved = resolveStateRef(entities, ref);
         if (resolved.error) warn(transition.line, `creates: ${resolved.error}`);
-        else transition.creates.push({ entity: resolved.entity.id, state: resolved.state.id });
+        else if (resolved.oldNameWarning) warn(transition.line, `creates: ${resolved.oldNameWarning}`);
+        if (!resolved.error) transition.creates.push({ entity: resolved.entity.id, state: resolved.state.id });
       });
     }));
 
@@ -662,6 +682,7 @@
           return;
         }
         const { entity, state } = resolved;
+        if (resolved.oldNameWarning) warn(node, `sets: ${resolved.oldNameWarning}`);
         if (node.stateAssignments.has(entity.id)) {
           warn(node, `sets: "${entity.name}" is set more than once on the same node.`);
           return;

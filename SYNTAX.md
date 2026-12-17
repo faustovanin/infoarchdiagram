@@ -100,6 +100,10 @@ entity: Shipment
 
 - **Ids** default to the label in lowercase, without accents, with non-alphanumeric characters turned into `_`. So `Awaiting payment` becomes `awaiting_payment` and `Negociação` becomes `negociacao`. Set `id:` to choose a different one. References also accept labels.
 - **`state:` attributes:** `id`, `code`, `initial: true`, `terminal: true`, `deprecated: true` or `deprecated: [old names]`, and `description`.
+- **Old state names:** `state: Awaiting signatures {deprecated: [Open, Pending]}` records names the state used to have.
+  - Node text that uses an old name is flagged like any deprecated term.
+  - `sets:`, `creates:` and transitions that refer to an old name (`deal.open`) still reach the state, with a warning naming the current reference.
+  - The Markdown export lists them in the state's notes ("formerly Open, Pending") and in the deprecated terms table.
 - **`transition: from -> to` attributes:**
   - `on`: the event.
   - `personas`: who triggers it.

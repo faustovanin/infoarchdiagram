@@ -58,6 +58,7 @@ test('personas and deprecated terms tables', () => {
   assert.ok(markdown.includes('| Purchase | Order | Term |  |'));
   assert.ok(markdown.includes('| Wishlist | (no replacement: remove it) | Term |  |'));
   assert.ok(markdown.includes('| Settled | Paid | State |  |'));
+  assert.ok(markdown.includes("formerly Settled"));
 });
 
 test('entity sections: states with codes and usage, transitions with creates and usage', () => {

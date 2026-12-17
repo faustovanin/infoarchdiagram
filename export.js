@@ -171,6 +171,7 @@
             state.initial ? 'initial' : '',
             state.terminal ? 'terminal' : '',
             state.deprecated ? 'deprecated: do not use' : '',
+            state.replaces && state.replaces.length > 0 ? `formerly ${state.replaces.join(', ')}` : '',
             createdBy.has(state.id) ? `created by ${createdBy.get(state.id).join(', ')}` : '',
             state.description || ''
           ].filter(Boolean).join('; '),

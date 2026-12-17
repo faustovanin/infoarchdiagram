@@ -547,3 +547,24 @@ test('wildcards survive use: imports', () => {
   assert.deepEqual(result.diagnostics.map(d => d.message), []);
   assert.deepEqual(result.entities[0].wildcards[0].from, ['a', 'b']);
 });
+
+test('old state names resolve to the current state with a warning', () => {
+  const result = parseDocument([
+    'entity: Deal',
+    '  state: Draft {initial: true}',
+    '  state: Awaiting signatures {deprecated: [Open, Pending]}',
+    '  state: Done {terminal: true}',
+    '  transition: draft -> open',
+    '  transition: * -> done {except: [pending]}',
+    'page: Start {sets: deal.draft}',
+    '  page: Send {sets: deal.open}'
+  ].join('\n'));
+  const messages = result.diagnostics.map(d => d.message);
+  const hint = '"Open" is an old name for state "Awaiting signatures" of "Deal". Use deal.awaiting_signatures.';
+  assert.ok(messages.includes(hint));
+  assert.ok(messages.includes(`sets: ${hint}`));
+  assert.ok(messages.includes('"Pending" is an old name for state "Awaiting signatures" of "Deal". Use deal.awaiting_signatures.'));
+  assert.ok(!messages.some(message => message.startsWith('No declared transition')));
+  assert.equal(result.entities[0].transitions[0].to, 'awaiting_signatures');
+  assert.deepEqual(result.entities[0].wildcards[0].from, ['draft']);
+});
