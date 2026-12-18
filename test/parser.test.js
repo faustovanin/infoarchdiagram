@@ -382,7 +382,7 @@ test('entities appear in the glossary with their states; state names are protect
   ].join('\n'));
   const conta = glossaryEntries.find(e => e.name === 'Conta');
   assert.equal(conta.category, 'Entity');
-  assert.deepEqual(conta.states, [{ name: 'Conta aberta', code: 'OPEN', initial: true, terminal: false, deprecated: false }]);
+  assert.deepEqual(conta.states, [{ id: 'conta_aberta', name: 'Conta aberta', code: 'OPEN', initial: true, terminal: false, deprecated: false, replacedBy: '' }]);
   assert.deepEqual(diagnostics.map(d => [d.line, d.message]), [
     [5, '"Ativa" is a deprecated term. Use "Conta aberta" instead.']
   ]);
@@ -567,4 +567,44 @@ test('old state names resolve to the current state with a warning', () => {
   assert.ok(!messages.some(message => message.startsWith('No declared transition')));
   assert.equal(result.entities[0].transitions[0].to, 'awaiting_signatures');
   assert.deepEqual(result.entities[0].wildcards[0].from, ['draft']);
+});
+
+test('a deprecated state names its replacement and its name is flagged in text', () => {
+  const result = parseDocument([
+    'entity: Deal',
+    '  state: Draft {initial: true}',
+    '  state: Open {deprecated: true, replacedBy: Pending}',
+    '  state: Pending',
+    '  state: Old {deprecated: true, replacedBy: nowhere}',
+    '  transition: draft -> open',
+    '  transition: draft -> pending',
+    '  transition: open -> pending',
+    '  transition: draft -> old',
+    'page: A {sets: deal.draft}',
+    '  page: B {sets: deal.open}',
+    '  page: Deal open'
+  ].join('\n'));
+  const messages = result.diagnostics.map(d => d.message);
+  assert.ok(messages.includes('State "Open" of "Deal" is deprecated. Use deal.pending instead.'));
+  assert.ok(messages.includes('"Open" is a deprecated term. Use "Pending" instead.'));
+  assert.ok(messages.includes('replacedBy: entity "Deal" has no other state "nowhere".'));
+  assert.ok(!messages.some(message => message.includes('declared deprecated but is also')));
+  assert.equal(result.entities[0].states[1].replacedBy, 'pending');
+  assert.deepEqual(result.glossary.deprecations.find(dep => dep.name === 'Open'),
+    { category: 'State', name: 'Open', replacement: 'Pending', description: '', line: 3 });
+});
+
+test('a retired state whose name is active in another entity is not flagged in text', () => {
+  const result = parseDocument([
+    'entity: Onboarding',
+    '  state: Pending {initial: true}',
+    '  state: Approved {deprecated: true}',
+    'entity: Deal',
+    '  state: Draft {initial: true}',
+    '  state: Approved',
+    '  transition: draft -> approved',
+    'page: Approved deals'
+  ].join('\n'));
+  assert.deepEqual(result.diagnostics.map(d => d.message), []);
+  assert.equal(result.entities[0].states[1].deprecated, true);
 });

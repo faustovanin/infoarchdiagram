@@ -69,6 +69,11 @@
     entity.states
       .filter(state => state.terminal)
       .forEach(state => lines.push(`  ${mermaidId(state.id)} --> [*]`));
+    const deprecatedStates = entity.states.filter(state => state.deprecated);
+    if (deprecatedStates.length > 0) {
+      lines.push('  classDef deprecated stroke-dasharray: 4 3, color: #94a3b8');
+      lines.push(`  class ${deprecatedStates.map(state => mermaidId(state.id)).join(', ')} deprecated`);
+    }
     lines.push('```');
     return lines.join('\n');
   }
@@ -163,6 +168,7 @@
           out.push('');
         }
 
+        const stateById = id => id ? entity.states.find(candidate => candidate.id === id) : null;
         out.push(table(['State', 'Code', 'Id', 'Notes', 'Set in'], entity.states.map(state => [
           state.name,
           code(state.code),
@@ -170,7 +176,9 @@
           [
             state.initial ? 'initial' : '',
             state.terminal ? 'terminal' : '',
-            state.deprecated ? 'deprecated: do not use' : '',
+            state.deprecated
+              ? (stateById(state.replacedBy) ? `deprecated: use ${stateById(state.replacedBy).name} instead` : 'deprecated: do not use')
+              : '',
             state.replaces && state.replaces.length > 0 ? `formerly ${state.replaces.join(', ')}` : '',
             createdBy.has(state.id) ? `created by ${createdBy.get(state.id).join(', ')}` : '',
             state.description || ''

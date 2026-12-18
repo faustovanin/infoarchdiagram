@@ -59,6 +59,7 @@ test('personas and deprecated terms tables', () => {
   assert.ok(markdown.includes('| Wishlist | (no replacement: remove it) | Term |  |'));
   assert.ok(markdown.includes('| Settled | Paid | State |  |'));
   assert.ok(markdown.includes("formerly Settled"));
+
 });
 
 test('entity sections: states with codes and usage, transitions with creates and usage', () => {
@@ -113,4 +114,22 @@ test('wildcard transitions: one table row and a Mermaid note', () => {
   assert.ok(!md.includes('| Draft | Cancelled |'), 'expanded transitions are not listed one by one');
   assert.ok(md.includes('  note left of cancelled : from any state except Held (cancel)'));
   assert.ok(!md.includes('draft --> cancelled'));
+});
+
+test('a deprecated state shows its replacement in notes, the deprecated table and Mermaid', () => {
+  const source = parseDocument([
+    'entity: Deal',
+    '  state: Draft {initial: true}',
+    '  state: Open {deprecated: true, replacedBy: Pending}',
+    '  state: Pending {terminal: true}',
+    '  transition: draft -> open',
+    '  transition: open -> pending'
+  ].join('\n'));
+  const md = buildGlossaryMarkdown({
+    title: 'Deals', sourcePath: 'g.txt', generatedOn: '2026-12-18',
+    glossaryEntries: source.glossaryEntries, entities: source.entities, usage: new Map()
+  });
+  assert.ok(md.includes('deprecated: use Pending instead'));
+  assert.ok(md.includes('| Open | Pending | State |'));
+  assert.ok(md.includes('  class open deprecated'));
 });

@@ -148,8 +148,10 @@
       const width = columnWidths[columnIndex];
       let y = MARGIN + (tallest - columnHeights[columnIndex]) / 2;
       (column || []).forEach((state, row) => {
+        const replacement = state.replacedBy && entity.states.find(candidate => candidate.id === state.replacedBy);
         positioned.set(state.id, {
           ...state,
+          replacedByName: replacement ? replacement.name : '',
           rank: columnIndex,
           row,
           x,
@@ -374,16 +376,22 @@
       const createdLabel = s.createdBy.length > 0
         ? `<text x="${s.x + s.w / 2}" y="${s.y - 7}" text-anchor="middle" font-size="9" class="fill-teal-700 dark:fill-teal-300">created by ${escapeXml(s.createdBy.join(', '))}</text>`
         : '';
-      const name = `<text x="${s.x + s.w / 2}" y="${s.y + (s.code ? 20 : 27)}" text-anchor="middle" font-size="11" font-weight="700"
-              class="fill-slate-800 dark:fill-slate-100"${s.deprecated ? ' text-decoration="line-through"' : ''}>${escapeXml(s.name)}</text>`;
+      const nameY = s.y + (s.code ? 20 : 27);
+      const name = `<text x="${s.x + s.w / 2}" y="${nameY}" text-anchor="middle" font-size="11" font-weight="700"
+              class="${s.deprecated ? 'fill-slate-400 dark:fill-slate-500' : 'fill-slate-800 dark:fill-slate-100'}">${escapeXml(s.name)}</text>`;
+      // A drawn dashed strike, like the border: text-decoration is not drawn everywhere (nor in the copied image).
+      const strikeHalf = Math.min(s.name.length * CHAR_WIDTH, s.w - 12) / 2;
+      const strike = s.deprecated
+        ? `<line x1="${s.x + s.w / 2 - strikeHalf}" y1="${nameY - 4}" x2="${s.x + s.w / 2 + strikeHalf}" y2="${nameY - 4}" class="stroke-amber-500" stroke-width="1.3" stroke-dasharray="4 3"/>`
+        : '';
       const code = s.code
-        ? `<text x="${s.x + s.w / 2}" y="${s.y + 35}" text-anchor="middle" font-size="9" font-family="ui-monospace, monospace" class="fill-indigo-600 dark:fill-indigo-300">${escapeXml(s.code)}</text>`
+        ? `<text x="${s.x + s.w / 2}" y="${s.y + 35}" text-anchor="middle" font-size="9" font-family="ui-monospace, monospace" class="${s.deprecated ? 'fill-slate-400 dark:fill-slate-500' : 'fill-indigo-600 dark:fill-indigo-300'}">${escapeXml(s.code)}</text>`
         : '';
       return `<g class="sm-state${options.onStateClick ? ' cursor-pointer' : ''}" data-state="${escapeXml(s.id)}"${stateClick(s.id)}>
-        <title>${escapeXml([s.name, s.code, s.initial ? 'initial' : '', s.terminal ? 'terminal' : '', s.deprecated ? 'deprecated' : ''].filter(Boolean).join(' · '))}</title>
+        <title>${escapeXml([s.name, s.code, s.initial ? 'initial' : '', s.terminal ? 'terminal' : '', s.deprecated ? `deprecated${s.replacedByName ? `: use ${s.replacedByName}` : ''}` : ''].filter(Boolean).join(' · '))}</title>
         ${initialMarker}
         <rect x="${s.x}" y="${s.y}" width="${s.w}" height="${s.h}" rx="11" class="fill-white dark:fill-slate-800 ${border}" stroke-width="${s.terminal ? 1 : 1.6}"${s.deprecated ? ' stroke-dasharray="4 3"' : ''}/>
-        ${terminalInner}${createdLabel}${name}${code}
+        ${terminalInner}${createdLabel}${name}${strike}${code}
       </g>`;
     }).join('');
 

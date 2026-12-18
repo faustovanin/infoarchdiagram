@@ -104,6 +104,11 @@ entity: Shipment
   - Node text that uses an old name is flagged like any deprecated term.
   - `sets:`, `creates:` and transitions that refer to an old name (`deal.open`) still reach the state, with a warning naming the current reference.
   - The Markdown export lists them in the state's notes ("formerly Open, Pending") and in the deprecated terms table.
+- **Deprecated states:** `state: Open {deprecated: true, replacedBy: Pending}` marks a status that still exists in old records but should no longer be set.
+  - Keep its transitions if old records still move out of it.
+  - `sets:` to it warns and names the replacement (`Use deal.pending instead.`). Its name in node text is flagged like a deprecated term.
+  - `replacedBy:` takes another state of the same entity, by id or label. Leave it out when nothing replaces the state.
+  - The state machine view draws it dashed and struck through. The export notes "deprecated: use Pending instead" and styles it dashed in Mermaid.
 - **`transition: from -> to` attributes:**
   - `on`: the event.
   - `personas`: who triggers it.

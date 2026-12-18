@@ -1953,7 +1953,9 @@ page: Cart {sets: order.draft}
       }
       if (entry.states && entry.states.length > 0) {
         const stateLabels = entry.states.map(state => {
-          const markers = [state.initial ? 'initial' : '', state.terminal ? 'terminal' : '', state.deprecated ? 'deprecated' : ''].filter(Boolean);
+          const replacement = state.replacedBy && entry.states.find(candidate => candidate.id === state.replacedBy);
+          const markers = [state.initial ? 'initial' : '', state.terminal ? 'terminal' : '',
+            state.deprecated ? (replacement ? `deprecated: use ${replacement.name}` : 'deprecated') : ''].filter(Boolean);
           const code = state.code ? ` <code class="font-mono text-indigo-600 dark:text-indigo-300">${escapeHtml(state.code)}</code>` : '';
           const suffix = markers.length > 0 ? ` <span class="text-slate-400">(${markers.join(', ')})</span>` : '';
           const nameHtml = state.deprecated ? `<span class="line-through">${escapeHtml(state.name)}</span>` : escapeHtml(state.name);
@@ -2693,7 +2695,9 @@ page: Cart {sets: order.draft}
       }).join('') + wildcardRows;
 
       const stateRows = entity.states.map(state => {
-        const markers = [state.initial ? 'initial' : '', state.terminal ? 'terminal' : '', state.deprecated ? 'deprecated' : '',
+        const replacement = state.replacedBy && entity.states.find(candidate => candidate.id === state.replacedBy);
+        const markers = [state.initial ? 'initial' : '', state.terminal ? 'terminal' : '',
+          state.deprecated ? (replacement ? `deprecated: use ${replacement.name}` : 'deprecated') : '',
           createdBy.has(state.id) ? `created by ${createdBy.get(state.id).join(', ')}` : ''].filter(Boolean).join(', ');
         return `
           <tr class="align-top border-t border-slate-100 dark:border-slate-700">

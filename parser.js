@@ -324,6 +324,13 @@
       if (key && !canonical.has(key)) canonical.set(key, { name });
     });
 
+    // A retired state whose name is still active elsewhere (another entity's state, a term):
+    // the state is deprecated, the word is not, so it is not flagged in text.
+    for (let i = glossary.deprecations.length - 1; i >= 0; i--) {
+      const dep = glossary.deprecations[i];
+      if (dep.ownState && !dep.source && canonical.has(foldText(dep.name).trim())) glossary.deprecations.splice(i, 1);
+    }
+
     const seenDeprecated = new Set();
     glossary.deprecations.forEach(dep => {
       const key = foldText(dep.name).trim();
@@ -496,6 +503,8 @@
       terminal: attributes.terminal,
       deprecated: attributes.isDeprecated,
       replaces: attributes.deprecated || [], // old names (deprecated: [..]): still resolved, with a warning
+      replacedByRef: attributes.isDeprecated ? attributes.replacedBy || '' : '',
+      replacedBy: '', // id of the state that replaces this deprecated one, set by validateEntities
       line
     };
   }
@@ -540,6 +549,17 @@
       entity.states.forEach(state => {
         if (seenStateIds.has(state.id)) warn(state.line, `State id "${state.id}" is declared more than once in "${entity.name}".`);
         seenStateIds.add(state.id);
+      });
+      entity.states.forEach(state => {
+        if (!state.replacedByRef) return;
+        const target = findState(entity, state.replacedByRef);
+        if (!target || target === state) {
+          warn(state.line, `replacedBy: entity "${entity.name}" has no other state "${state.replacedByRef}".`);
+          return;
+        }
+        if (target.deprecated) warn(state.line, `"${state.name}" is replaced by "${target.name}", which is also deprecated.`);
+        state.replacedBy = target.id;
+        if (state.deprecation) state.deprecation.replacement = target.name;
       });
       const initials = entity.states.filter(state => state.initial);
       if (initials.length > 1) {
@@ -642,7 +662,7 @@
 
     // A state is reachable if it is initial, a transition target, or created by another entity.
     entities.filter(entity => !entity.source).forEach(entity => entity.states.forEach(state => {
-      if (state.initial) return;
+      if (state.initial || state.deprecated) return; // a retired state may only exist in old records
       const reachedByTransition = entity.transitions.some(transition => transition.to === state.id);
       const reachedByCreates = entities.some(other => other.transitions.some(transition =>
         transition.creates.some(target => target.entity === entity.id && target.state === state.id)));
@@ -687,7 +707,11 @@
           warn(node, `sets: "${entity.name}" is set more than once on the same node.`);
           return;
         }
-        if (state.deprecated) warn(node, `State "${state.name}" of "${entity.name}" is deprecated.`);
+        if (state.deprecated) {
+          const replacement = findState(entity, state.replacedBy);
+          warn(node, `State "${state.name}" of "${entity.name}" is deprecated.` +
+            (replacement ? ` Use ${entity.id}.${replacement.id} instead.` : ''));
+        }
 
         const fromId = previousStateFor(node, entity.id);
         const from = fromId ? findState(entity, fromId) : null;
@@ -939,7 +963,15 @@
         } else if (kind === 'state') {
           const state = createState(label, attributes, index + 1);
           currentEntity.entity.states.push(state);
-          glossary.extraCanonicalNames.push(state.name);
+          if (state.deprecated) {
+            // The state's own name is now a deprecated term; validateEntities fills in the replacement.
+            const deprecation = { category: 'State', name: state.name, replacement: '', description: '', line: index + 1 };
+            Object.defineProperty(state, 'deprecation', { value: deprecation, enumerable: false });
+            Object.defineProperty(deprecation, 'ownState', { value: true, enumerable: false });
+            glossary.deprecations.push(deprecation);
+          } else {
+            glossary.extraCanonicalNames.push(state.name);
+          }
           attributes.deprecated.forEach(oldName => glossary.deprecations.push({
             category: 'State', name: oldName, replacement: state.name, description: '', line: index + 1
           }));
@@ -1108,12 +1140,12 @@
       });
     });
 
+    const entityDiagnostics = validateEntities(entities, lineOffsets); // first: resolves replacedBy of states
     validateGlossary(glossary, lineOffsets);
-    const entityDiagnostics = validateEntities(entities, lineOffsets);
     glossary.entries.forEach(entry => {
       if (entry.category !== 'Entity') return;
       const entity = entities.find(candidate => foldText(candidate.name) === foldText(entry.name));
-      entry.states = entity ? entity.states.map(({ name, code, initial, terminal, deprecated }) => ({ name, code, initial, terminal, deprecated })) : [];
+      entry.states = entity ? entity.states.map(({ id, name, code, initial, terminal, deprecated, replacedBy }) => ({ id, name, code, initial, terminal, deprecated, replacedBy })) : [];
     });
     const diagnostics = [
       ...declarationDiagnostics,
